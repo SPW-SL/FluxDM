@@ -1,4 +1,4 @@
-"""Headless PySide6 UI tests (QT_QPA_PLATFORM=offscreen) via pytest-qt."""
+"""Headless PySide6 v2.0 UI tests (QT_QPA_PLATFORM=offscreen) via pytest-qt."""
 
 from __future__ import annotations
 
@@ -20,11 +20,20 @@ from ui.clipboard_watcher import ClipboardToastBanner, extract_first_http_url
 from ui.dialogs.batch_dialog import BatchDownloadDialog, parse_url_lines
 from ui.dialogs.checksum_dialog import ChecksumDialog
 from ui.dialogs.video_picker_dialog import VideoPickerDialog
+from ui.icons import brand_logo_pixmap, vector_icon
 from ui.main_window import MainWindow
 from ui.themes.theme_manager import ThemeManager
 
 
-def test_main_window_sidebar_filtering_drawer_and_themes(
+def test_vector_icons_and_brand_logo_render_cleanly(qtbot: object) -> None:
+    del qtbot
+    ico = vector_icon("download", "#38BDF8", 18)
+    assert not ico.isNull()
+    logo = brand_logo_pixmap(28)
+    assert not logo.isNull()
+
+
+def test_main_window_v2_search_filters_sparkline_drawer_and_themes(
     qtbot: object,
     repository: DownloadRepository,
     tmp_path: Path,
@@ -58,8 +67,19 @@ def test_main_window_sidebar_filtering_drawer_and_themes(
     qtbot.addWidget(window)  # type: ignore[attr-defined]
     window.show()
 
-    # Manually push tasks snapshot to verify table + proxy filtering + drawer immediately
+    # Empty state switches to table view once tasks arrive
+    window._on_tasks_updated([])
+    assert window.content_stack.currentWidget() is window.empty_page
+
     window._on_tasks_updated([t1, t2])
+    window._on_aggregate_speed_changed(12_500_000.0, 1)
+    assert window.content_stack.currentWidget() is window.table_view
+    assert window.proxy_model.rowCount() == 2
+
+    # Instant header live search filter
+    window.toolbar.search_edit.setText("manual")
+    assert window.proxy_model.rowCount() == 1
+    window.toolbar.search_edit.clear()
     assert window.proxy_model.rowCount() == 2
 
     # Filter by category 'Videos'
@@ -70,7 +90,7 @@ def test_main_window_sidebar_filtering_drawer_and_themes(
     window.proxy_model.set_sidebar_filter("status", "completed")
     assert window.proxy_model.rowCount() == 1
 
-    # Reset to 'all' and open bottom details drawer
+    # Reset to 'all' and open bottom Transfer Inspector Card
     window.proxy_model.set_sidebar_filter("status", "all")
     assert window.proxy_model.rowCount() == 2
 
@@ -79,6 +99,7 @@ def test_main_window_sidebar_filtering_drawer_and_themes(
     assert window.details_drawer.isVisible()
     assert window.details_drawer.current_task_id == t1.id
     window.details_drawer.segment_bar.repaint()
+    window.sidebar.sparkline.repaint()
 
     # Sidebar collapse & expand
     assert window.sidebar.isVisible()
@@ -87,15 +108,17 @@ def test_main_window_sidebar_filtering_drawer_and_themes(
     window.toolbar.btn_sidebar.click()
     assert window.sidebar.isVisible()
 
-    # Theme switching (Dark & Light QSS)
+    # Theme switching (Midnight Obsidian Dark & Alabaster Light QSS + QPalette sync)
     tm = ThemeManager()
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     assert tm.apply(app, "dark") == "dark"
-    assert "#13161c" in app.styleSheet()
+    assert "#0b0f19" in app.styleSheet()
     assert tm.apply(app, "light") == "light"
-    assert "#f8fafc" in app.styleSheet()
+    assert "#eef2f6" in app.styleSheet()
 
+    window.toggle_theme_quick()
+    window.grab()
     window.quit_application()
 
 
@@ -114,7 +137,6 @@ def test_video_picker_playlist_and_audio_only_selection(qtbot: object) -> None:
     dlg = VideoPickerDialog(meta)
     qtbot.addWidget(dlg)  # type: ignore[attr-defined]
 
-    # Uncheck second playlist item and select Audio-only M4A
     dlg.playlist_list.item(1).setCheckState(Qt.CheckState.Unchecked)
     dlg.chk_audio_only.setChecked(True)
     dlg.combo_audio_format.setCurrentIndex(1)  # m4a
