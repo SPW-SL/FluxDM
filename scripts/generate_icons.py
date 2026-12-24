@@ -37,8 +37,9 @@ def render_icon_image(size: int) -> QImage:
     radius = size * 0.22
 
     grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    grad.setColorAt(0.0, QColor("#3b82f6"))
-    grad.setColorAt(1.0, QColor("#1d4ed8"))
+    grad.setColorAt(0.0, QColor("#6366F1"))
+    grad.setColorAt(0.55, QColor("#4F46E5"))
+    grad.setColorAt(1.0, QColor("#0EA5E9"))
 
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(grad)
