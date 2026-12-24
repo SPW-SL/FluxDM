@@ -1,4 +1,4 @@
-"""Main PySide6 desktop window assembling Toolbar, Sidebar, Table, Details Drawer, and Tray."""
+"""Main PySide6 v2.0 desktop window with floating workspace cards, live telemetry, and custom delegates."""
 
 from __future__ import annotations
 
@@ -10,13 +10,16 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSpinBox,
+    QStackedWidget,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -30,6 +33,7 @@ from ui.dialogs.add_url_dialog import AddUrlDialog
 from ui.dialogs.batch_dialog import BatchDownloadDialog
 from ui.dialogs.checksum_dialog import ChecksumDialog
 from ui.dialogs.settings_dialog import SettingsDialog
+from ui.icons import brand_logo_pixmap
 from ui.sidebar import CollapsibleSidebar
 from ui.table_model import (
     COL_CONNECTIONS,
@@ -42,7 +46,10 @@ from ui.table_model import (
     ROLE_TASK,
     DownloadFilterProxyModel,
     DownloadTableModel,
+    FileNameItemDelegate,
     ProgressBarDelegate,
+    StatusBadgeDelegate,
+    format_bytes,
     format_speed,
 )
 from ui.themes.theme_manager import ThemeManager
@@ -54,9 +61,16 @@ from utils.desktop import open_file_natively, reveal_in_file_manager
 from utils.paths import get_asset_path
 from utils.power import execute_post_queue_action
 
+VIEW_TITLES: dict[str, str] = {
+    "all": "All Downloads",
+    "downloading": "Active Transfers",
+    "queued": "Queued & Paused",
+    "completed": "Completed Downloads",
+}
+
 
 class MainWindow(QMainWindow):
-    """Minimalist, responsive IDM-inspired desktop download manager window."""
+    """Modern card-layered desktop download manager window (FluxDM v2.0)."""
 
     def __init__(
         self,
@@ -73,9 +87,11 @@ class MainWindow(QMainWindow):
         self._force_quit = smoke_mode
         self._theme_manager = ThemeManager()
         self._startup_bin_worker: BinaryCheckWorker | None = None
+        self._active_view_label = "All Downloads"
+        self._all_tasks_cache: list[DownloadTask] = []
 
-        self.setWindowTitle("FluxDM — Download Manager")
-        self.resize(1100, 660)
+        self.setWindowTitle("FluxDM")
+        self.resize(1160, 700)
         icon_file = get_asset_path("fluxdm.png")
         if icon_file is not None:
             self.setWindowIcon(QIcon(str(icon_file)))
@@ -92,11 +108,11 @@ class MainWindow(QMainWindow):
             parent=self,
         )
 
-        # Top Toolbar
+        # Unified Command Header Bar
         self.toolbar = MainToolBar(self)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
 
-        # Central layout: Left Sidebar + Right (Clipboard Banner + Table + Bottom Drawer)
+        # Central layout: Left Navigation Rail + Floating Workspace Canvas
         central = QWidget(self)
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
@@ -106,83 +122,158 @@ class MainWindow(QMainWindow):
         self.sidebar = CollapsibleSidebar(self)
         outer.addWidget(self.sidebar)
 
-        right_pane = QWidget(self)
-        right_layout = QVBoxLayout(right_pane)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
+        right_canvas = QWidget(self)
+        right_layout = QVBoxLayout(right_canvas)
+        right_layout.setContentsMargins(14, 12, 14, 12)
+        right_layout.setSpacing(10)
 
         self.clipboard_banner = ClipboardToastBanner(self)
         right_layout.addWidget(self.clipboard_banner)
 
-        # Main Download Table
+        # Floating Main Workspace Card (Header Strip + Stacked Table / Empty State)
+        self.workspace_card = QFrame(self)
+        self.workspace_card.setObjectName("WorkspaceCard")
+        card_layout = QVBoxLayout(self.workspace_card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setSpacing(0)
+
+        self.workspace_header = QFrame(self.workspace_card)
+        self.workspace_header.setObjectName("WorkspaceHeader")
+        wh_layout = QHBoxLayout(self.workspace_header)
+        wh_layout.setContentsMargins(16, 10, 16, 10)
+        wh_layout.setSpacing(10)
+
+        self.lbl_view_title = QLabel("All Downloads", self.workspace_header)
+        self.lbl_view_title.setObjectName("ViewTitleLabel")
+        wh_layout.addWidget(self.lbl_view_title)
+
+        self.lbl_view_summary = QLabel("0 items", self.workspace_header)
+        self.lbl_view_summary.setObjectName("ViewSummaryPill")
+        wh_layout.addWidget(self.lbl_view_summary)
+        wh_layout.addStretch(1)
+        card_layout.addWidget(self.workspace_header)
+
+        # Download Table & Proxy Model
         self.table_model = DownloadTableModel(self)
         self.proxy_model = DownloadFilterProxyModel(self)
         self.proxy_model.setSourceModel(self.table_model)
 
-        self.table_view = QTableView(self)
+        self.table_view = QTableView(self.workspace_card)
         self.table_view.setModel(self.proxy_model)
+        self.table_view.setMouseTracking(True)
+        self.table_view.viewport().setMouseTracking(True)
+        self.table_view.setItemDelegateForColumn(COL_NAME, FileNameItemDelegate(self.table_view))
         self.table_view.setItemDelegateForColumn(COL_PROGRESS, ProgressBarDelegate(self.table_view))
+        self.table_view.setItemDelegateForColumn(COL_STATUS, StatusBadgeDelegate(self.table_view))
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table_view.setAlternatingRowColors(True)
         self.table_view.setShowGrid(False)
         self.table_view.verticalHeader().setVisible(False)
-        self.table_view.verticalHeader().setDefaultSectionSize(38)
+        self.table_view.verticalHeader().setDefaultSectionSize(54)
         self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         header = self.table_view.horizontalHeader()
         header.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(COL_SIZE, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(COL_SIZE, QHeaderView.ResizeMode.Fixed)
+        self.table_view.setColumnWidth(COL_SIZE, 92)
         header.setSectionResizeMode(COL_PROGRESS, QHeaderView.ResizeMode.Fixed)
-        self.table_view.setColumnWidth(COL_PROGRESS, 155)
-        header.setSectionResizeMode(COL_SPEED, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(COL_ETA, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(COL_CONNECTIONS, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_view.setColumnWidth(COL_PROGRESS, 195)
+        header.setSectionResizeMode(COL_SPEED, QHeaderView.ResizeMode.Fixed)
+        self.table_view.setColumnWidth(COL_SPEED, 100)
+        header.setSectionResizeMode(COL_ETA, QHeaderView.ResizeMode.Fixed)
+        self.table_view.setColumnWidth(COL_ETA, 96)
+        header.setSectionResizeMode(COL_CONNECTIONS, QHeaderView.ResizeMode.Fixed)
+        self.table_view.setColumnWidth(COL_CONNECTIONS, 88)
+        header.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeMode.Fixed)
+        self.table_view.setColumnWidth(COL_STATUS, 126)
 
-        right_layout.addWidget(self.table_view, 1)
+        # Welcoming Empty State Page
+        self.empty_page = self._build_empty_state_widget()
 
-        # Slim Bottom Details Drawer
+        self.content_stack = QStackedWidget(self.workspace_card)
+        self.content_stack.addWidget(self.table_view)
+        self.content_stack.addWidget(self.empty_page)
+        card_layout.addWidget(self.content_stack, 1)
+
+        right_layout.addWidget(self.workspace_card, 1)
+
+        # Docked Bottom Transfer Inspector Card
         self.details_drawer = DetailsDrawer(self)
         right_layout.addWidget(self.details_drawer)
 
-        outer.addWidget(right_pane, 1)
+        outer.addWidget(right_canvas, 1)
 
-        # Status Bar with live transfer speed, engine status, and global speed limit spinbox
         self._build_status_bar()
 
-        # System Tray & Clipboard Watcher
         self.tray = TrayController(self)
         self.clipboard_watcher = ClipboardUrlWatcher(self)
 
         self._wire_signals()
         self._sync_toolbar_from_settings()
+        self._refresh_theme_icons()
 
-        # Start async download engine loop and non-blocking first-launch binary scan
         self.bridge.start()
         if not smoke_mode:
             self._run_initial_binary_check()
 
+    def _build_empty_state_widget(self) -> QWidget:
+        page = QWidget(self.workspace_card)
+        vbox = QVBoxLayout(page)
+        vbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vbox.setSpacing(10)
+
+        logo = QLabel(page)
+        logo.setPixmap(brand_logo_pixmap(48))
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vbox.addWidget(logo)
+
+        title = QLabel("Ready for high-speed downloads", page)
+        title.setObjectName("EmptyStateTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vbox.addWidget(title)
+
+        sub = QLabel(
+            "Paste a direct file archive, installer, or non-DRM video stream link to begin.",
+            page,
+        )
+        sub.setObjectName("EmptyStateSubtitle")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vbox.addWidget(sub)
+
+        cta = QPushButton("+ New Download", page)
+        cta.setObjectName("AccentButton")
+        cta.setFixedWidth(168)
+        cta.setCursor(Qt.CursorShape.PointingHandCursor)
+        cta.clicked.connect(lambda: self.open_add_url_dialog())
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_row.addWidget(cta)
+        btn_row.addStretch(1)
+        vbox.addLayout(btn_row)
+        return page
+
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
-        self.lbl_engine_info = QLabel("Engines: Ready", self)
+        self.lbl_engine_info = QLabel("Engines: aria2c · yt-dlp · ffmpeg ready", self)
         sb.addWidget(self.lbl_engine_info)
 
-        sb.addPermanentWidget(QLabel("Global Limit:", self))
+        sb.addPermanentWidget(QLabel("Global Speed Cap:", self))
         self.spin_status_limit = QSpinBox(self)
         self.spin_status_limit.setRange(0, 1_000_000)
         self.spin_status_limit.setSingleStep(256)
         self.spin_status_limit.setSpecialValueText("Unlimited")
         self.spin_status_limit.setSuffix(" KB/s")
+        self.spin_status_limit.setFixedWidth(124)
         self.spin_status_limit.valueChanged.connect(self._on_status_speed_spin_changed)
         sb.addPermanentWidget(self.spin_status_limit)
 
-        self.lbl_live_speed = QLabel("Speed: 0 B/s  |  Active: 0", self)
-        self.lbl_live_speed.setStyleSheet("padding-left: 12px; padding-right: 6px; font-weight: 600;")
+        self.lbl_live_speed = QLabel("0 B/s  ·  0 active", self)
+        self.lbl_live_speed.setStyleSheet("padding-left: 12px; padding-right: 8px; font-weight: 700;")
         sb.addPermanentWidget(self.lbl_live_speed)
 
     def _wire_signals(self) -> None:
-        # Toolbar
         self.toolbar.toggle_sidebar_requested.connect(self.sidebar.toggle_collapsed)
         self.toolbar.add_url_requested.connect(lambda: self.open_add_url_dialog())
         self.toolbar.batch_requested.connect(self.open_batch_dialog)
@@ -191,28 +282,31 @@ class MainWindow(QMainWindow):
         self.toolbar.remove_requested.connect(lambda: self._remove_selected(delete_files=False))
         self.toolbar.speed_limit_toggled.connect(self._on_speed_limit_toggled)
         self.toolbar.clipboard_monitor_toggled.connect(self._on_clipboard_toggled)
+        self.toolbar.search_text_changed.connect(self._on_search_changed)
+        self.toolbar.theme_cycle_requested.connect(self.toggle_theme_quick)
         self.toolbar.settings_requested.connect(self.open_settings_dialog)
 
         QShortcut(QKeySequence("Ctrl+N"), self, activated=lambda: self.open_add_url_dialog())
+        QShortcut(
+            QKeySequence("Ctrl+F"),
+            self,
+            activated=lambda: self.toolbar.search_edit.setFocus(),
+        )
 
-        # Sidebar & Table
-        self.sidebar.filter_changed.connect(self.proxy_model.set_sidebar_filter)
+        self.sidebar.filter_changed.connect(self._on_sidebar_filter_changed)
         self.table_view.clicked.connect(self._on_row_clicked)
         self.table_view.doubleClicked.connect(self._on_row_double_clicked)
         self.table_view.customContextMenuRequested.connect(self._show_table_context_menu)
         self.details_drawer.task_speed_limit_changed.connect(self.bridge.set_task_speed_limit)
 
-        # Clipboard
         self.clipboard_watcher.url_detected.connect(self.clipboard_banner.offer_url)
         self.clipboard_banner.add_clicked.connect(self.open_add_url_dialog)
 
-        # Tray
         self.tray.show_window_requested.connect(self._restore_from_tray)
         self.tray.resume_all_requested.connect(self.bridge.resume_all)
         self.tray.pause_all_requested.connect(self.bridge.pause_all)
         self.tray.quit_requested.connect(self.quit_application)
 
-        # EngineBridge signals
         self.bridge.tasks_updated.connect(self._on_tasks_updated)
         self.bridge.aggregate_speed_changed.connect(self._on_aggregate_speed_changed)
         self.bridge.task_completed.connect(self._on_task_completed)
@@ -220,6 +314,57 @@ class MainWindow(QMainWindow):
         self.bridge.engine_error.connect(
             lambda msg: self.statusBar().showMessage(f"Engine error: {msg}", 6000)
         )
+
+    def _refresh_theme_icons(self) -> None:
+        is_dark = self._theme_manager.is_dark
+        self.toolbar.refresh_icons(is_dark=is_dark)
+        self.sidebar.refresh_icons(is_dark=is_dark)
+        self.details_drawer.refresh_icons(is_dark=is_dark)
+        self.table_view.viewport().update()
+
+    def toggle_theme_quick(self) -> None:
+        """One-click header toggle switching smoothly between Midnight Obsidian and Alabaster."""
+        next_mode = "light" if self._theme_manager.is_dark else "dark"
+        settings = self._repo.get_settings()
+        settings.theme = next_mode
+        self._repo.save_settings(settings)
+
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            self._theme_manager.apply(app, next_mode)
+        self._refresh_theme_icons()
+
+    def _on_sidebar_filter_changed(self, kind: str, value: str) -> None:
+        self._active_view_label = (
+            VIEW_TITLES.get(value, value.capitalize()) if kind == "status" else value
+        )
+        self.proxy_model.set_sidebar_filter(kind, value)
+        self._refresh_workspace_header()
+
+    def _on_search_changed(self, text: str) -> None:
+        self.proxy_model.set_search_query(text)
+        self._refresh_workspace_header()
+
+    def _refresh_workspace_header(self) -> None:
+        visible_rows = self.proxy_model.rowCount()
+        total_rows = len(self._all_tasks_cache)
+        total_bytes = sum(t.total_bytes for t in self._all_tasks_cache if t.total_bytes > 0)
+        done_count = sum(
+            1 for t in self._all_tasks_cache if t.status == DownloadStatus.COMPLETED
+        )
+
+        self.lbl_view_title.setText(self._active_view_label)
+        parts = [f"{visible_rows} item{'s' if visible_rows != 1 else ''}"]
+        if total_bytes > 0:
+            parts.append(f"{format_bytes(total_bytes)} total")
+        if done_count > 0:
+            parts.append(f"{done_count} completed")
+        self.lbl_view_summary.setText("  ·  ".join(parts))
+
+        if total_rows == 0 or visible_rows == 0:
+            self.content_stack.setCurrentWidget(self.empty_page)
+        else:
+            self.content_stack.setCurrentWidget(self.table_view)
 
     def _sync_toolbar_from_settings(self) -> None:
         settings = self._repo.get_settings()
@@ -244,10 +389,10 @@ class MainWindow(QMainWindow):
 
     def _on_initial_binaries_checked(self, statuses: dict[str, BinaryStatus]) -> None:
         parts = [
-            f"{name}: {'OK' if st.available else 'Fallback/Missing'}"
+            f"{name}: {'Ready' if st.available else 'Fallback'}"
             for name, st in statuses.items()
         ]
-        self.lbl_engine_info.setText("  |  ".join(parts))
+        self.lbl_engine_info.setText("  ·  ".join(parts))
 
     # ------------------------------------------------------------------
     # Dialog Workflows
@@ -286,6 +431,7 @@ class MainWindow(QMainWindow):
             if isinstance(app, QApplication):
                 self._theme_manager.apply(app, settings.theme)
             self._sync_toolbar_from_settings()
+            self._refresh_theme_icons()
             self.bridge.reload_settings_and_categories()
 
     def open_checksum_dialog(self, task: DownloadTask) -> None:
@@ -372,12 +518,12 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
 
-        act_resume = QAction("Resume", self)
+        act_resume = QAction("Resume Transfer", self)
         act_resume.setEnabled(task.status in {DownloadStatus.PAUSED, DownloadStatus.FAILED})
         act_resume.triggered.connect(lambda: self.bridge.resume_tasks([task.id]))
         menu.addAction(act_resume)
 
-        act_pause = QAction("Pause", self)
+        act_pause = QAction("Pause Transfer", self)
         act_pause.setEnabled(task.status in {DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED})
         act_pause.triggered.connect(lambda: self.bridge.pause_tasks([task.id]))
         menu.addAction(act_pause)
@@ -389,7 +535,7 @@ class MainWindow(QMainWindow):
         act_open.triggered.connect(lambda: open_file_natively(task.target_path))
         menu.addAction(act_open)
 
-        act_folder = QAction("Open Containing Folder", self)
+        act_folder = QAction("Reveal in Folder", self)
         act_folder.triggered.connect(
             lambda: reveal_in_file_manager(
                 task.target_path if task.target_path.exists() else Path(task.save_dir)
@@ -406,7 +552,7 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        act_remove = QAction("Remove from List", self)
+        act_remove = QAction("Remove from Queue", self)
         act_remove.triggered.connect(lambda: self._remove_selected(delete_files=False))
         menu.addAction(act_remove)
 
@@ -443,8 +589,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_tasks_updated(self, tasks: list[DownloadTask]) -> None:
+        self._all_tasks_cache = list(tasks)
         self.table_model.update_tasks(tasks)
         self.sidebar.update_counts(tasks)
+        self._refresh_workspace_header()
+
         drawer_tid = self.details_drawer.current_task_id
         if drawer_tid and self.details_drawer.isVisible():
             updated = self.table_model.task_by_id(drawer_tid)
@@ -453,7 +602,8 @@ class MainWindow(QMainWindow):
 
     def _on_aggregate_speed_changed(self, total_speed_bps: float, active_count: int) -> None:
         speed_txt = format_speed(total_speed_bps) if total_speed_bps > 0 else "0 B/s"
-        self.lbl_live_speed.setText(f"Speed: {speed_txt}  |  Active: {active_count}")
+        self.lbl_live_speed.setText(f"{speed_txt}  ·  {active_count} active")
+        self.sidebar.update_telemetry(speed_txt, total_speed_bps, active_count)
         self.tray.update_transfer_speed(total_speed_bps, active_count)
 
     def _on_task_completed(self, task: DownloadTask) -> None:
