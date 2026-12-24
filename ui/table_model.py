@@ -1,31 +1,35 @@
-"""High-performance virtualized QAbstractTableModel, filter proxy, and progress bar delegate."""
+"""Virtualized QAbstractTableModel, search/filter proxy, and modern custom cell delegates."""
 
 from __future__ import annotations
+
+from urllib.parse import urlparse
 
 from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
+    QPointF,
     QRectF,
     QSortFilterProxyModel,
     Qt,
 )
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
 )
 
 from core.models import DownloadStatus, DownloadTask
+from ui.icons import paint_category_badge
+from ui.themes.theme_manager import is_dark_theme_active
 
 COLUMNS: tuple[str, ...] = (
-    "File Name",
+    "File & Source",
     "Size",
     "Progress",
     "Speed",
-    "ETA",
-    "Connections",
+    "Time Left",
+    "Threads",
     "Status",
 )
 
@@ -72,6 +76,15 @@ def format_eta(seconds: int | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+def _paint_row_bg(painter: QPainter, option: QStyleOptionViewItem, is_dark: bool) -> None:
+    if option.state & QStyle.StateFlag.State_Selected:
+        sel_bg = QColor("#1B2A46") if is_dark else QColor("#E0E7FF")
+        painter.fillRect(option.rect, sel_bg)
+    elif option.state & QStyle.StateFlag.State_MouseOver:
+        hov_bg = QColor("#152033") if is_dark else QColor("#F1F5F9")
+        painter.fillRect(option.rect, hov_bg)
+
+
 class DownloadTableModel(QAbstractTableModel):
     """Table model backing the main download queue view."""
 
@@ -94,6 +107,12 @@ class DownloadTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
             if 0 <= section < len(COLUMNS):
                 return COLUMNS[section]
+        if role == Qt.ItemDataRole.TextAlignmentRole and orientation == Qt.Orientation.Horizontal:
+            if section in {COL_SIZE, COL_SPEED, COL_ETA, COL_CONNECTIONS}:
+                return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if section == COL_STATUS:
+                return int(Qt.AlignmentFlag.AlignCenter)
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def update_tasks(self, new_tasks: list[DownloadTask]) -> None:
@@ -142,18 +161,6 @@ class DownloadTableModel(QAbstractTableModel):
         if role == ROLE_CATEGORY:
             return task.category
 
-        if role == Qt.ItemDataRole.DecorationRole and col == COL_NAME:
-            style = QApplication.style()
-            icon_map = {
-                "Videos": QStyle.StandardPixmap.SP_MediaPlay,
-                "Music": QStyle.StandardPixmap.SP_MediaVolume,
-                "Documents": QStyle.StandardPixmap.SP_FileIcon,
-                "Compressed": QStyle.StandardPixmap.SP_DirLinkIcon,
-                "Programs": QStyle.StandardPixmap.SP_ComputerIcon,
-            }
-            pixmap = icon_map.get(task.category, QStyle.StandardPixmap.SP_FileIcon)
-            return style.standardIcon(pixmap)
-
         if role == Qt.ItemDataRole.TextAlignmentRole:
             if col in {COL_SIZE, COL_SPEED, COL_ETA, COL_CONNECTIONS}:
                 return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -161,12 +168,14 @@ class DownloadTableModel(QAbstractTableModel):
                 return int(Qt.AlignmentFlag.AlignCenter)
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
+        if role == Qt.ItemDataRole.ForegroundRole and col == COL_SPEED:
+            if task.status == DownloadStatus.DOWNLOADING and task.speed_bps > 0:
+                return QColor("#38BDF8" if is_dark_theme_active() else "#0284C7")
+
         if role == Qt.ItemDataRole.DisplayRole:
             if col == COL_NAME:
                 return task.file_name
             if col == COL_SIZE:
-                if task.total_bytes > 0 and task.status != DownloadStatus.COMPLETED:
-                    return f"{format_bytes(task.downloaded_bytes)} / {format_bytes(task.total_bytes)}"
                 if task.total_bytes > 0:
                     return format_bytes(task.total_bytes)
                 return format_bytes(task.downloaded_bytes) if task.downloaded_bytes > 0 else "—"
@@ -178,8 +187,8 @@ class DownloadTableModel(QAbstractTableModel):
                 return format_eta(task.eta_seconds) if task.status == DownloadStatus.DOWNLOADING else "—"
             if col == COL_CONNECTIONS:
                 if task.status == DownloadStatus.DOWNLOADING:
-                    return f"{task.active_connections} / {task.connections}"
-                return str(task.connections)
+                    return f"{task.active_connections}/{task.connections}"
+                return f"{task.connections}"
             if col == COL_STATUS:
                 return task.status.value.capitalize()
 
@@ -192,50 +201,75 @@ class DownloadTableModel(QAbstractTableModel):
 
 
 class DownloadFilterProxyModel(QSortFilterProxyModel):
-    """Filters download rows by Sidebar status or category without mutating underlying tasks."""
+    """Filters download rows by Sidebar status/category AND instant header search text."""
 
     def __init__(self, parent: object | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._filter_kind = "status"
         self._filter_value = "all"
+        self._search_query = ""
 
-    def set_sidebar_filter(self, kind: str, value: str) -> None:
+    def _apply_change(self, mutator: object) -> None:
         if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
             self.beginFilterChange()
-            self._filter_kind = kind
-            self._filter_value = value
+            mutator()  # type: ignore[operator]
             self.endFilterChange()
         else:
+            mutator()  # type: ignore[operator]
+            self.invalidateFilter()
+
+    def set_sidebar_filter(self, kind: str, value: str) -> None:
+        def _upd() -> None:
             self._filter_kind = kind
             self._filter_value = value
-            self.invalidateFilter()
+
+        self._apply_change(_upd)
+
+    def set_search_query(self, query: str) -> None:
+        cleaned = query.strip().lower()
+        if cleaned == self._search_query:
+            return
+
+        def _upd() -> None:
+            self._search_query = cleaned
+
+        self._apply_change(_upd)
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         src = self.sourceModel()
         if src is None:
             return True
         idx = src.index(source_row, 0, source_parent)
+        task = src.data(idx, ROLE_TASK)
         status_val = str(src.data(idx, ROLE_STATUS) or "")
         cat_val = str(src.data(idx, ROLE_CATEGORY) or "")
 
         if self._filter_kind == "status":
-            if self._filter_value == "all":
-                return True
             if self._filter_value == "queued":
-                return status_val in {
+                if status_val not in {
                     DownloadStatus.QUEUED.value,
                     DownloadStatus.PAUSED.value,
-                }
-            return status_val == self._filter_value
+                }:
+                    return False
+            elif self._filter_value != "all" and status_val != self._filter_value:
+                return False
+        elif self._filter_kind == "category":
+            if cat_val.lower() != self._filter_value.lower():
+                return False
 
-        if self._filter_kind == "category":
-            return cat_val.lower() == self._filter_value.lower()
+        if self._search_query and isinstance(task, DownloadTask):
+            haystack = (
+                f"{task.file_name} {task.category} {task.status.value} "
+                f"{task.engine_type.value} {task.url}"
+            ).lower()
+            if self._search_query not in haystack:
+                return False
 
         return True
 
 
-class ProgressBarDelegate(QStyledItemDelegate):
-    """Paints a sleek rounded progress bar with percentage text inside table cells."""
+class FileNameItemDelegate(QStyledItemDelegate):
+    """Paints a 34x34 color-coded category badge + primary filename + secondary metadata subtitle."""
 
     def paint(
         self,
@@ -243,45 +277,221 @@ class ProgressBarDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex,
     ) -> None:
+        task = index.data(ROLE_TASK)
+        if not isinstance(task, DownloadTask):
+            super().paint(painter, option, index)
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_dark = is_dark_theme_active()
+        _paint_row_bg(painter, option, is_dark)
+
+        # Left accent stripe on selected row
+        if option.state & QStyle.StateFlag.State_Selected:
+            stripe = QRectF(
+                float(option.rect.left()),
+                float(option.rect.top() + 8),
+                3.0,
+                float(option.rect.height() - 16),
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#38BDF8" if is_dark else "#4F46E5"))
+            painter.drawRoundedRect(stripe, 1.5, 1.5)
+
+        badge_rect = QRectF(
+            float(option.rect.left() + 14),
+            float(option.rect.center().y() - 17),
+            34.0,
+            34.0,
+        )
+        paint_category_badge(painter, badge_rect, task.category, is_dark=is_dark)
+
+        text_x = badge_rect.right() + 12.0
+        avail_w = max(40.0, float(option.rect.right()) - text_x - 10.0)
+
+        # Primary filename line
+        title_font = QFont(option.font)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(title_font)
+        title_fm = QFontMetrics(title_font)
+        elided_name = title_fm.elidedText(task.file_name, Qt.TextElideMode.ElideMiddle, int(avail_w))
+
+        primary_color = QColor("#F1F5F9") if is_dark else QColor("#0F172A")
+        painter.setPen(primary_color)
+        top_rect = QRectF(text_x, float(option.rect.top() + 8), avail_w, 20.0)
+        painter.drawText(top_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_name)
+
+        # Secondary subtitle line (Category · Engine · Domain)
+        host = urlparse(task.url).netloc or "local"
+        engine_label = "YT-DLP" if task.engine_type.value == "ytdlp" else task.engine_type.value.upper().replace("_", " ")
+        subtitle = f"{task.category}  ·  {engine_label}  ·  {host}"
+
+        sub_font = QFont(option.font)
+        sub_font.setPointSizeF(max(8.5, option.font.pointSizeF() - 1.5))
+        painter.setFont(sub_font)
+        sub_fm = QFontMetrics(sub_font)
+        elided_sub = sub_fm.elidedText(subtitle, Qt.TextElideMode.ElideRight, int(avail_w))
+
+        sub_color = QColor("#64748B") if is_dark else QColor("#64748B")
+        if option.state & QStyle.StateFlag.State_Selected:
+            sub_color = QColor("#94A3B8") if is_dark else QColor("#4F46E5")
+        painter.setPen(sub_color)
+        bot_rect = QRectF(text_x, float(option.rect.top() + 27), avail_w, 18.0)
+        painter.drawText(bot_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_sub)
+
+        painter.restore()
+
+
+class ProgressBarDelegate(QStyledItemDelegate):
+    """Paints percentage + byte summary above a slim smooth gradient progress pill."""
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        task = index.data(ROLE_TASK)
         pct = float(index.data(ROLE_PROGRESS) or 0.0)
         status = str(index.data(ROLE_STATUS) or "queued")
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_dark = is_dark_theme_active()
+        _paint_row_bg(painter, option, is_dark)
 
-        if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(option.rect, option.palette.highlight())
+        cell = QRectF(option.rect).adjusted(10.0, 8.0, -10.0, -8.0)
 
-        rect = QRectF(option.rect).adjusted(8.0, 7.0, -8.0, -7.0)
-        radius = min(7.0, rect.height() / 2.0)
+        # Top caption row: percentage on left, downloaded bytes on right
+        cap_font = QFont(option.font)
+        cap_font.setPointSizeF(max(8.5, option.font.pointSizeF() - 1.2))
+        cap_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(cap_font)
 
-        # Track background
-        track_color = QColor("#262d3d") if option.palette.window().color().lightness() < 128 else QColor("#e2e8f0")
+        pct_color = QColor("#E2E8F0") if is_dark else QColor("#1E293B")
+        painter.setPen(pct_color)
+        cap_rect = QRectF(cell.left(), cell.top() + 1.0, cell.width(), 16.0)
+        painter.drawText(cap_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{pct:.1f}%")
+
+        if isinstance(task, DownloadTask):
+            if task.status == DownloadStatus.COMPLETED:
+                detail_txt = "Done"
+            elif task.total_bytes > 0:
+                detail_txt = f"{format_bytes(task.downloaded_bytes)} / {format_bytes(task.total_bytes)}"
+            else:
+                detail_txt = format_bytes(task.downloaded_bytes) if task.downloaded_bytes > 0 else "Waiting"
+
+            sub_font = QFont(option.font)
+            sub_font.setPointSizeF(max(8.0, option.font.pointSizeF() - 1.8))
+            painter.setFont(sub_font)
+            painter.setPen(QColor("#64748B"))
+            painter.drawText(cap_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, detail_txt)
+
+        # Slim 7px rounded gradient progress track
+        bar_rect = QRectF(cell.left(), cell.bottom() - 11.0, cell.width(), 7.0)
+        radius = 3.5
+        track_color = QColor("#1E293B") if is_dark else QColor("#E2E8F0")
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(track_color)
-        painter.drawRoundedRect(rect, radius, radius)
+        painter.drawRoundedRect(bar_rect, radius, radius)
 
-        # Fill bar
-        fill_colors = {
-            DownloadStatus.DOWNLOADING.value: QColor("#3b82f6"),
-            DownloadStatus.COMPLETED.value: QColor("#10b981"),
-            DownloadStatus.PAUSED.value: QColor("#f59e0b"),
-            DownloadStatus.FAILED.value: QColor("#ef4444"),
-            DownloadStatus.QUEUED.value: QColor("#64748b"),
-        }
-        fill_color = fill_colors.get(status, QColor("#3b82f6"))
         ratio = min(1.0, max(0.0, pct / 100.0))
         if ratio > 0.0:
-            fill_rect = QRectF(rect.left(), rect.top(), max(radius * 2, rect.width() * ratio), rect.height())
-            painter.setBrush(fill_color)
+            fill_w = max(radius * 2.0, bar_rect.width() * ratio)
+            fill_rect = QRectF(bar_rect.left(), bar_rect.top(), fill_w, bar_rect.height())
+
+            grad = QLinearGradient(fill_rect.topLeft(), fill_rect.topRight())
+            if status == DownloadStatus.COMPLETED.value:
+                grad.setColorAt(0.0, QColor("#059669"))
+                grad.setColorAt(1.0, QColor("#34D399"))
+            elif status == DownloadStatus.PAUSED.value:
+                grad.setColorAt(0.0, QColor("#D97706"))
+                grad.setColorAt(1.0, QColor("#FBBF24"))
+            elif status == DownloadStatus.FAILED.value:
+                grad.setColorAt(0.0, QColor("#E11D48"))
+                grad.setColorAt(1.0, QColor("#FB7185"))
+            else:
+                grad.setColorAt(0.0, QColor("#6366F1"))
+                grad.setColorAt(1.0, QColor("#38BDF8"))
+
+            painter.setBrush(grad)
             painter.drawRoundedRect(fill_rect, radius, radius)
 
-        # Text overlay
-        text_color = (
-            QColor("#f8fafc")
-            if option.palette.window().color().lightness() < 128 or ratio > 0.52
-            else QColor("#0f172a")
+        painter.restore()
+
+
+class StatusBadgeDelegate(QStyledItemDelegate):
+    """Paints a harmonized soft-tinted semantic status pill with indicator dot."""
+
+    DARK_TOKENS: dict[str, tuple[str, str, str]] = {
+        DownloadStatus.DOWNLOADING.value: ("Downloading", "#38BDF8", "#0C4A6E"),
+        DownloadStatus.COMPLETED.value: ("Completed", "#34D399", "#064E3B"),
+        DownloadStatus.PAUSED.value: ("Paused", "#FBBF24", "#451A03"),
+        DownloadStatus.QUEUED.value: ("Queued", "#94A3B8", "#1E293B"),
+        DownloadStatus.FAILED.value: ("Failed", "#FB7185", "#4C0519"),
+        DownloadStatus.CANCELED.value: ("Canceled", "#94A3B8", "#1E293B"),
+    }
+
+    LIGHT_TOKENS: dict[str, tuple[str, str, str]] = {
+        DownloadStatus.DOWNLOADING.value: ("Downloading", "#0284C7", "#E0F2FE"),
+        DownloadStatus.COMPLETED.value: ("Completed", "#059669", "#D1FAE5"),
+        DownloadStatus.PAUSED.value: ("Paused", "#B45309", "#FEF3C7"),
+        DownloadStatus.QUEUED.value: ("Queued", "#475569", "#F1F5F9"),
+        DownloadStatus.FAILED.value: ("Failed", "#E11D48", "#FFE4E6"),
+        DownloadStatus.CANCELED.value: ("Canceled", "#475569", "#F1F5F9"),
+    }
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        status = str(index.data(ROLE_STATUS) or "queued")
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        is_dark = is_dark_theme_active()
+        _paint_row_bg(painter, option, is_dark)
+
+        tokens = self.DARK_TOKENS if is_dark else self.LIGHT_TOKENS
+        label, fg_hex, bg_hex = tokens.get(status, tokens[DownloadStatus.QUEUED.value])
+
+        badge_font = QFont(option.font)
+        badge_font.setPointSizeF(max(8.5, option.font.pointSizeF() - 1.2))
+        badge_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(badge_font)
+        fm = QFontMetrics(badge_font)
+
+        pill_w = min(float(option.rect.width() - 12), float(fm.horizontalAdvance(label) + 28))
+        pill_h = 22.0
+        pill_rect = QRectF(
+            float(option.rect.center().x()) - pill_w * 0.5,
+            float(option.rect.center().y()) - pill_h * 0.5,
+            pill_w,
+            pill_h,
         )
-        painter.setPen(QPen(text_color))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"{pct:.1f}%")
+
+        bg_color = QColor(bg_hex)
+        if is_dark:
+            bg_color.setAlpha(185)
+        border_color = QColor(fg_hex)
+        border_color.setAlpha(85 if is_dark else 100)
+
+        painter.setPen(QPen(border_color, 1.0))
+        painter.setBrush(bg_color)
+        painter.drawRoundedRect(pill_rect, 11.0, 11.0)
+
+        # Status dot
+        dot_center = QPointF(pill_rect.left() + 10.5, pill_rect.center().y())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(fg_hex))
+        painter.drawEllipse(dot_center, 3.0, 3.0)
+
+        # Status text
+        painter.setPen(QColor(fg_hex))
+        txt_rect = QRectF(pill_rect.left() + 17.0, pill_rect.top(), pill_rect.width() - 22.0, pill_h)
+        painter.drawText(txt_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+
         painter.restore()
