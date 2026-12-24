@@ -1,0 +1,224 @@
+name: Build & Publish Windows + Linux Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows 10/11 (.exe Installer & Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e . --no-deps
+
+      - name: Fetch static Windows 64-bit engines (aria2c, ffmpeg, yt-dlp)
+        run: python scripts/fetch_bundle_binaries.py --platform win32
+
+      - name: Run linter, full Windows test suite, and headless Qt smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ruff check .
+          pytest -v
+          python main.py --smoke-test
+
+      - name: Build Windows Setup Installer (.exe), Portable Zip, and Single-File .exe
+        env:
+          QT_QPA_PLATFORM: offscreen
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $TagName = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { "v1.0.0" }
+          $RawVer = $TagName.TrimStart("v")
+          New-Item -ItemType Directory -Force -Path "release_assets" | Out-Null
+
+          Write-Host "=== 1. Building full onedir distribution (with aria2c + ffmpeg + yt-dlp) ==="
+          python build_windows.py
+          & "dist\FluxDM\FluxDM.exe" --smoke-test
+          if ($LASTEXITCODE -ne 0) { throw "Frozen onedir FluxDM.exe smoke test failed!" }
+
+          Write-Host "=== 2. Creating Portable ZIP archive ==="
+          python -c "import shutil; shutil.make_archive(r'release_assets\FluxDM-$TagName-win64-portable', 'zip', r'dist', 'FluxDM')"
+
+          Write-Host "=== 3. Compiling Windows Setup Wizard Installer (Inno Setup 6) ==="
+          $Iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $Iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $Iscc "/DMyAppVersion=$RawVer" "installer\windows_installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed!" }
+          Move-Item -Force "dist\FluxDM-Setup-v$RawVer-win64.exe" "release_assets\FluxDM-Setup-$TagName-win64.exe"
+
+          Write-Host "=== 4. Building Single-File Portable .exe ==="
+          Remove-Item -Force "bin\ffmpeg.exe", "bin\ffprobe.exe" -ErrorAction SilentlyContinue
+          python build_windows.py --onefile
+          & "dist\FluxDM.exe" --smoke-test
+          if ($LASTEXITCODE -ne 0) { throw "Frozen onefile FluxDM.exe smoke test failed!" }
+          Move-Item -Force "dist\FluxDM.exe" "release_assets\FluxDM-$TagName-win64-portable.exe"
+
+          Get-ChildItem "release_assets" | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release_assets/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux x86_64 (AppImage & Tarball)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system packages (aria2, ffmpeg, Qt XCB/EGL libs)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 ffmpeg libxcb-cursor0 libegl1 libgl1 libxkbcommon0 libdbus-1-3 file desktop-file-utils
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e . --no-deps
+
+      - name: Fetch standalone yt-dlp Linux binary
+        run: python scripts/fetch_bundle_binaries.py --platform linux
+
+      - name: Run linter, full Linux test suite, and headless Qt smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ruff check .
+          pytest -v
+          python main.py --smoke-test
+
+      - name: Build Linux AppImage and Portable Tarball
+        env:
+          QT_QPA_PLATFORM: offscreen
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG_NAME="${INPUT_TAG:-v1.0.0}"
+          fi
+          mkdir -p release_assets
+
+          sudo curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
+
+          chmod +x build_linux.sh installer/install_linux.sh
+          ./build_linux.sh
+
+          # Smoke-test both frozen binary and AppImage headlessly
+          ./dist/FluxDM/FluxDM --smoke-test
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/FluxDM-x86_64.AppImage --smoke-test
+
+          cp ./dist/FluxDM-x86_64.AppImage "release_assets/FluxDM-${TAG_NAME}-linux-x86_64.AppImage"
+
+          mkdir -p stage_tar/FluxDM-linux-x86_64
+          cp -a ./dist/FluxDM stage_tar/FluxDM-linux-x86_64/FluxDM
+          cp installer/install_linux.sh README.md LICENSE stage_tar/FluxDM-linux-x86_64/
+          chmod +x stage_tar/FluxDM-linux-x86_64/install_linux.sh
+          tar -C stage_tar -czf "release_assets/FluxDM-${TAG_NAME}-linux-x86_64.tar.gz" FluxDM-linux-x86_64
+
+          ls -lh release_assets/
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release_assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows & Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist_artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG_NAME="${INPUT_TAG:-v1.0.0}"
+          fi
+
+          cd dist_artifacts
+          sha256sum FluxDM-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat > release_notes.md <<EOF
+          ## FluxDM ${TAG_NAME} — Windows 10/11 & Linux Release
+
+          ### Windows 10 / 11 (64-bit) — Ready to Install
+          - **\`FluxDM-Setup-${TAG_NAME}-win64.exe\` (Recommended Windows Installer):**
+            Full Setup Wizard with Start Menu & Desktop shortcuts, clean Windows Uninstaller, and pre-bundled **\`aria2c.exe\`**, **\`ffmpeg.exe\`**, and **\`yt-dlp.exe\`** (works out of the box—no Python or extra tools required).
+          - **\`FluxDM-${TAG_NAME}-win64-portable.exe\` (Single-File Portable \`.exe\`):**
+            Standalone no-install executable (bundles \`aria2c.exe\` + \`yt-dlp.exe\`; double-click and run).
+          - **\`FluxDM-${TAG_NAME}-win64-portable.zip\` (Full Portable Folder Archive):**
+            Extract anywhere and run \`FluxDM.exe\` with instant startup and bundled \`aria2c.exe\`, \`ffmpeg.exe\`, and \`yt-dlp.exe\`.
+
+          ### Linux (\`x86_64\` — Ubuntu, Fedora, Arch)
+          - **\`FluxDM-${TAG_NAME}-linux-x86_64.AppImage\`:**
+            \`chmod +x FluxDM-${TAG_NAME}-linux-x86_64.AppImage && ./FluxDM-${TAG_NAME}-linux-x86_64.AppImage\`
+          - **\`FluxDM-${TAG_NAME}-linux-x86_64.tar.gz\`:**
+            Extract and run \`./install_linux.sh\` to install desktop launcher & \`~/.local/bin/fluxdm\`.
+
+          ### Integrity Verification
+          Compare downloaded files against \`SHA256SUMS.txt\` (or use FluxDM's built-in right-click **Verify Checksum** tool).
+          EOF
+
+          sed -i 's/^          //' release_notes.md
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" FluxDM-* SHA256SUMS.txt --clobber
+            gh release edit "${TAG_NAME}" --title "FluxDM ${TAG_NAME}" --notes-file release_notes.md
+          else
+            gh release create "${TAG_NAME}" FluxDM-* SHA256SUMS.txt \
+              --title "FluxDM ${TAG_NAME}" \
+              --notes-file release_notes.md
+          fi
