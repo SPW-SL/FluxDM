@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.qss text eol=lf
+*.iss text eol=crlf
+*.ico binary
+*.png binary
