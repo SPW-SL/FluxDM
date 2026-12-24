@@ -1,19 +1,24 @@
-"""Top action toolbar for FluxDM."""
+"""Modern unified command header bar with HiDPI vector icons, live search, and theme switcher."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
     QSizePolicy,
-    QStyle,
     QToolBar,
     QToolButton,
     QWidget,
 )
 
+from ui.icons import brand_logo_pixmap, vector_icon
+
 
 class MainToolBar(QToolBar):
-    """Minimalist icon+text toolbar matching IDM-inspired workflow."""
+    """Unified header command bar with brand mark, capsule actions, instant search, and theme toggle."""
 
     toggle_sidebar_requested = Signal()
     add_url_requested = Signal()
@@ -23,119 +28,198 @@ class MainToolBar(QToolBar):
     remove_requested = Signal()
     speed_limit_toggled = Signal(bool)
     clipboard_monitor_toggled = Signal(bool)
+    search_text_changed = Signal(str)
+    theme_cycle_requested = Signal()
     settings_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("Main Toolbar", parent)
+        self.setObjectName("HeaderToolBar")
         self.setMovable(False)
         self.setFloatable(False)
-        self.setIconSize(QSize(18, 18))
-        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.setIconSize(QSize(17, 17))
 
-        style = self.style()
+        container = QWidget(self)
+        row = QHBoxLayout(container)
+        row.setContentsMargins(6, 4, 6, 4)
+        row.setSpacing(6)
 
+        # Sidebar toggle + Brand mark
         self.btn_sidebar = self._make_button(
-            "☰",
-            tooltip="Collapse / Expand Sidebar",
-            checkable=False,
+            "",
+            tooltip="Collapse / Expand Navigation Rail",
+            icon_only=True,
         )
+        self.btn_sidebar.setFixedSize(32, 32)
         self.btn_sidebar.clicked.connect(self.toggle_sidebar_requested.emit)
-        self.addWidget(self.btn_sidebar)
+        row.addWidget(self.btn_sidebar)
 
+        brand_wrap = QWidget(container)
+        brand_layout = QHBoxLayout(brand_wrap)
+        brand_layout.setContentsMargins(2, 0, 8, 0)
+        brand_layout.setSpacing(7)
+
+        self.lbl_logo = QLabel(brand_wrap)
+        self.lbl_logo.setPixmap(brand_logo_pixmap(26))
+        self.lbl_logo.setFixedSize(26, 26)
+        brand_layout.addWidget(self.lbl_logo)
+
+        self.lbl_brand = QLabel("FluxDM", brand_wrap)
+        self.lbl_brand.setObjectName("BrandWordmark")
+        brand_layout.addWidget(self.lbl_brand)
+        row.addWidget(brand_wrap)
+
+        # Primary creation actions
         self.btn_add = self._make_button(
-            "+ Add URL",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder),
+            "New Download",
             object_name="PrimaryActionBtn",
-            tooltip="Add a direct file or video URL (Ctrl+N)",
+            tooltip="Add a direct file or video stream URL (Ctrl+N)",
         )
         self.btn_add.clicked.connect(self.add_url_requested.emit)
-        self.addWidget(self.btn_add)
+        row.addWidget(self.btn_add)
 
         self.btn_batch = self._make_button(
             "Batch",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_FileDialogListView),
-            tooltip="Add multiple URLs or import a .txt list",
+            tooltip="Queue multiple URLs or import a .txt list",
         )
         self.btn_batch.clicked.connect(self.batch_requested.emit)
-        self.addWidget(self.btn_batch)
+        row.addWidget(self.btn_batch)
 
-        self.addSeparator()
+        row.addWidget(self._make_divider(container))
 
+        # Queue playback controls
         self.btn_resume = self._make_button(
             "Resume",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_MediaPlay),
             tooltip="Resume selected (or all paused) downloads",
         )
         self.btn_resume.clicked.connect(self.resume_requested.emit)
-        self.addWidget(self.btn_resume)
+        row.addWidget(self.btn_resume)
 
         self.btn_pause = self._make_button(
             "Pause",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_MediaPause),
             tooltip="Pause selected (or all active) downloads",
         )
         self.btn_pause.clicked.connect(self.pause_requested.emit)
-        self.addWidget(self.btn_pause)
+        row.addWidget(self.btn_pause)
 
         self.btn_remove = self._make_button(
-            "Stop/Remove",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_TrashIcon),
+            "Remove",
+            object_name="DangerHoverBtn",
             tooltip="Stop and remove selected downloads",
         )
         self.btn_remove.clicked.connect(self.remove_requested.emit)
-        self.addWidget(self.btn_remove)
+        row.addWidget(self.btn_remove)
 
-        self.addSeparator()
+        row.addWidget(self._make_divider(container))
 
+        # Feature pill toggles
         self.btn_speed_limit = self._make_button(
-            "Speed Limit",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_ArrowDown),
+            "Speed Cap",
             checkable=True,
             tooltip="Toggle global bandwidth speed limiter",
         )
         self.btn_speed_limit.toggled.connect(self.speed_limit_toggled.emit)
-        self.addWidget(self.btn_speed_limit)
+        row.addWidget(self.btn_speed_limit)
 
         self.btn_clipboard = self._make_button(
-            "Clipboard Monitor",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_FileLinkIcon),
+            "Clipboard",
             checkable=True,
-            tooltip="Watch clipboard for copied download URLs",
+            tooltip="Monitor clipboard for copied download links",
         )
         self.btn_clipboard.toggled.connect(self.clipboard_monitor_toggled.emit)
-        self.addWidget(self.btn_clipboard)
+        row.addWidget(self.btn_clipboard)
 
-        spacer = QWidget(self)
+        spacer = QWidget(container)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.addWidget(spacer)
+        row.addWidget(spacer, 1)
 
+        # Instant Live Search pill input
+        self.search_edit = QLineEdit(container)
+        self.search_edit.setObjectName("HeaderSearchInput")
+        self.search_edit.setPlaceholderText("Search files, categories, status... (Ctrl+F)")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(220)
+        self.search_edit.setMaximumWidth(290)
+        self.search_edit.textChanged.connect(self.search_text_changed.emit)
+        row.addWidget(self.search_edit)
+
+        # Quick Theme Switcher button
+        self.btn_theme = self._make_button(
+            "",
+            tooltip="Switch Dark / Light theme",
+            icon_only=True,
+        )
+        self.btn_theme.setFixedSize(34, 34)
+        self.btn_theme.clicked.connect(self.theme_cycle_requested.emit)
+        row.addWidget(self.btn_theme)
+
+        # Settings button
         self.btn_settings = self._make_button(
             "Settings",
-            icon=style.standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView),
             tooltip="Configure preferences, scheduler, categories, and engines",
         )
         self.btn_settings.clicked.connect(self.settings_requested.emit)
-        self.addWidget(self.btn_settings)
+        row.addWidget(self.btn_settings)
+
+        self.addWidget(container)
+        self._search_action = None
+        self.refresh_icons(is_dark=True)
+
+    @staticmethod
+    def _make_divider(parent: QWidget) -> QFrame:
+        line = QFrame(parent)
+        line.setObjectName("ToolbarDivider")
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setFixedWidth(1)
+        line.setFixedHeight(22)
+        return line
 
     def _make_button(
         self,
         text: str,
         *,
-        icon: object | None = None,
         checkable: bool = False,
         object_name: str = "",
         tooltip: str = "",
+        icon_only: bool = False,
     ) -> QToolButton:
         btn = QToolButton(self)
         btn.setText(text)
-        if icon is not None:
-            btn.setIcon(icon)  # type: ignore[arg-type]
-            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        else:
-            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        btn.setIconSize(QSize(16, 16))
+        btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly
+            if icon_only
+            else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
         btn.setCheckable(checkable)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
         if object_name:
             btn.setObjectName(object_name)
         if tooltip:
             btn.setToolTip(tooltip)
         return btn
+
+    def refresh_icons(self, *, is_dark: bool) -> None:
+        """Re-tint all vector toolbar glyphs to match active Dark or Light surface palette."""
+        fg = "#CBD5E1" if is_dark else "#334155"
+        muted = "#64748B" if is_dark else "#64748B"
+
+        self.btn_sidebar.setIcon(vector_icon("sidebar", fg, 17))
+        self.btn_add.setIcon(vector_icon("plus", "#FFFFFF", 16))
+        self.btn_batch.setIcon(vector_icon("layers", fg, 16))
+        self.btn_resume.setIcon(vector_icon("play", "#34D399" if is_dark else "#059669", 16))
+        self.btn_pause.setIcon(vector_icon("pause", "#FBBF24" if is_dark else "#D97706", 16))
+        self.btn_remove.setIcon(vector_icon("trash", "#FB7185" if is_dark else "#E11D48", 16))
+        self.btn_speed_limit.setIcon(vector_icon("gauge", fg, 16))
+        self.btn_clipboard.setIcon(vector_icon("clipboard", fg, 16))
+        self.btn_theme.setIcon(
+            vector_icon("sun" if is_dark else "moon", "#FBBF24" if is_dark else "#4F46E5", 17)
+        )
+        self.btn_settings.setIcon(vector_icon("settings", fg, 16))
+
+        if self._search_action is not None:
+            self.search_edit.removeAction(self._search_action)
+        self._search_action = self.search_edit.addAction(
+            vector_icon("search", muted, 15),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
