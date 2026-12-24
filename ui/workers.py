@@ -1,0 +1,276 @@
+"""Background asyncio & QThread worker bridge keeping zero I/O on the Qt UI thread."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QObject, QThread, Signal
+
+from core.checksum import compute_file_hash
+from core.models import DownloadStatus, DownloadTask, MediaOptions, RouteTarget
+from core.queue_manager import QueueManager
+from core.scheduler import QueueScheduler
+from db.repository import DownloadRepository
+from utils.binaries import BinaryManager
+
+
+class BinaryCheckWorker(QThread):
+    """Runs BinaryManager detection / update off the Qt main thread."""
+
+    progress_message = Signal(str)
+    finished_check = Signal(object)  # dict[str, BinaryStatus]
+
+    def __init__(
+        self,
+        binary_manager: BinaryManager,
+        *,
+        allow_network: bool = False,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._mgr = binary_manager
+        self._allow_network = allow_network
+
+    def run(self) -> None:
+        statuses = self._mgr.check_and_update_engines(
+            allow_network=self._allow_network,
+            progress_callback=self.progress_message.emit,
+        )
+        self.finished_check.emit(statuses)
+
+
+class ChecksumWorker(QThread):
+    """Computes streaming SHA-256 and MD5 digests off the Qt main thread."""
+
+    progress_changed = Signal(int)  # 0..100
+    checksum_ready = Signal(str, str)  # (sha256_hex, md5_hex)
+    checksum_failed = Signal(str)
+
+    def __init__(self, file_path: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._file_path = Path(file_path)
+        self._canceled = threading.Event()
+
+    def cancel(self) -> None:
+        self._canceled.set()
+
+    def run(self) -> None:
+        try:
+            def on_sha_prog(done: int, total: int) -> None:
+                if total > 0:
+                    self.progress_changed.emit(int((done / total) * 50))
+
+            def on_md5_prog(done: int, total: int) -> None:
+                if total > 0:
+                    self.progress_changed.emit(50 + int((done / total) * 50))
+
+            sha256_hex = compute_file_hash(
+                self._file_path,
+                "sha256",
+                cancel_check=self._canceled.is_set,
+                progress_callback=on_sha_prog,
+            )
+            md5_hex = compute_file_hash(
+                self._file_path,
+                "md5",
+                cancel_check=self._canceled.is_set,
+                progress_callback=on_md5_prog,
+            )
+            self.progress_changed.emit(100)
+            self.checksum_ready.emit(sha256_hex, md5_hex)
+        except InterruptedError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.checksum_failed.emit(str(exc))
+
+
+class EngineBridge(QObject):
+    """Hosts an isolated asyncio event-loop thread driving QueueManager via Qt Signals."""
+
+    tasks_updated = Signal(object)  # list[DownloadTask]
+    aggregate_speed_changed = Signal(float, int)  # (total_speed_bps, active_count)
+    probe_finished = Signal(str, object, str)  # (request_id, ProbeResult | None, error_msg)
+    task_completed = Signal(object)  # DownloadTask
+    queue_finished = Signal()
+    engine_error = Signal(str)
+
+    def __init__(
+        self,
+        repository: DownloadRepository,
+        *,
+        binary_manager: BinaryManager | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._repo = repository
+        self._binary_manager = binary_manager or BinaryManager()
+        self._qm = QueueManager(repository=repository, binary_manager=self._binary_manager)
+        self._scheduler = QueueScheduler(lambda: self._qm.settings)
+        self._qm.schedule_gate = self._scheduler.is_transfer_allowed
+
+        self._qm.on_tasks_updated = self._handle_tasks_updated
+        self._qm.on_task_completed = lambda task: self.task_completed.emit(task)
+        self._qm.on_queue_finished = lambda: self.queue_finished.emit()
+
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._thread_main,
+            name="FluxDM-AsyncEngineThread",
+            daemon=True,
+        )
+
+    @property
+    def binary_manager(self) -> BinaryManager:
+        return self._binary_manager
+
+    def start(self) -> None:
+        if not self._thread.is_alive():
+            self._thread.start()
+            self._ready.wait(timeout=5.0)
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(self._qm.shutdown(), self._loop)
+            try:
+                fut.result(timeout=6.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+    def _thread_main(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_until_complete(self._qm.start())
+        self._ready.set()
+        self._loop.run_forever()
+        pending = asyncio.all_tasks(self._loop)
+        for t in pending:
+            t.cancel()
+        if pending:
+            self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        self._loop.close()
+
+    def _submit(self, coro: Any) -> None:
+        if self._closed or not self._loop.is_running():
+            return
+
+        def _done_callback(fut: Any) -> None:
+            try:
+                fut.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                self.engine_error.emit(str(exc))
+
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        future.add_done_callback(_done_callback)
+
+    def _handle_tasks_updated(self, tasks: list[DownloadTask]) -> None:
+        total_speed = sum(
+            t.speed_bps for t in tasks if t.status == DownloadStatus.DOWNLOADING
+        )
+        active_cnt = sum(1 for t in tasks if t.status == DownloadStatus.DOWNLOADING)
+        self.tasks_updated.emit(tasks)
+        self.aggregate_speed_changed.emit(total_speed, active_cnt)
+
+    # ------------------------------------------------------------------
+    # Non-blocking Commands Callable from Qt UI Thread
+    # ------------------------------------------------------------------
+
+    def inspect_url(
+        self,
+        request_id: str,
+        url: str,
+        override_route: RouteTarget | None = None,
+    ) -> None:
+        async def _job() -> None:
+            try:
+                res = await self._qm.inspect_url(url, override_route=override_route)
+                self.probe_finished.emit(request_id, res, "")
+            except Exception as exc:  # noqa: BLE001
+                self.probe_finished.emit(request_id, None, str(exc))
+
+        self._submit(_job())
+
+    def add_download(
+        self,
+        *,
+        url: str,
+        file_name: str | None = None,
+        save_dir: Path | None = None,
+        route: RouteTarget = RouteTarget.DIRECT,
+        connections: int | None = None,
+        speed_limit_kbps: int = 0,
+        total_bytes: int = 0,
+        accept_ranges: bool = False,
+        media_options: MediaOptions | None = None,
+    ) -> None:
+        self._submit(
+            self._qm.add_download(
+                url=url,
+                file_name=file_name,
+                save_dir=save_dir,
+                route=route,
+                connections=connections,
+                speed_limit_kbps=speed_limit_kbps,
+                total_bytes=total_bytes,
+                accept_ranges=accept_ranges,
+                media_options=media_options,
+            )
+        )
+
+    def add_batch_urls(
+        self,
+        urls: list[str],
+        *,
+        save_dir: Path | None = None,
+        connections: int | None = None,
+    ) -> None:
+        self._submit(
+            self._qm.add_batch_urls(urls, save_dir=save_dir, connections=connections)
+        )
+
+    def pause_tasks(self, task_ids: list[str]) -> None:
+        async def _job() -> None:
+            for tid in task_ids:
+                await self._qm.pause_task(tid)
+
+        self._submit(_job())
+
+    def resume_tasks(self, task_ids: list[str]) -> None:
+        async def _job() -> None:
+            for tid in task_ids:
+                await self._qm.resume_task(tid)
+
+        self._submit(_job())
+
+    def pause_all(self) -> None:
+        self._submit(self._qm.pause_all())
+
+    def resume_all(self) -> None:
+        self._submit(self._qm.resume_all())
+
+    def remove_tasks(self, task_ids: list[str], *, delete_files: bool = False) -> None:
+        async def _job() -> None:
+            for tid in task_ids:
+                await self._qm.remove_task(tid, delete_file=delete_files)
+
+        self._submit(_job())
+
+    def set_global_speed_limit(self, *, enabled: bool, kbps: int) -> None:
+        self._submit(self._qm.set_global_speed_limit(enabled=enabled, kbps=kbps))
+
+    def set_task_speed_limit(self, task_id: str, kbps: int) -> None:
+        self._submit(self._qm.set_task_speed_limit(task_id, kbps))
+
+    def reload_settings_and_categories(self) -> None:
+        self._submit(self._qm.reload_settings_and_categories())
