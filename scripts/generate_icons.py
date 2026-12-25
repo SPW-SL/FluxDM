@@ -117,6 +117,13 @@ def main() -> None:
     ico_path.write_bytes(build_ico_bytes())
     print(f"Generated {png_path} and {ico_path}")
 
+    ext_icons_dir = PROJECT_ROOT / "browser-extension" / "icons"
+    ext_icons_dir.mkdir(parents=True, exist_ok=True)
+    for sz in (16, 32, 48, 128):
+        icon_file = ext_icons_dir / f"icon{sz}.png"
+        icon_file.write_bytes(qimage_to_png_bytes(render_icon_image(sz)))
+    print(f"Generated Chrome/Firefox extension icons in {ext_icons_dir}")
+
 
 if __name__ == "__main__":
     main()
