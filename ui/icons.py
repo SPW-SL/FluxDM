@@ -226,6 +226,46 @@ def draw_glyph(painter: QPainter, name: str, rect: QRectF, color: str, stroke: f
         painter.drawPath(chev)
         painter.drawLine(QPointF(x + w * 0.50, y + h * 0.60), QPointF(x + w * 0.66, y + h * 0.60))
 
+    elif name == "chevron_down":
+        path = QPainterPath()
+        path.moveTo(x + w * 0.22, y + h * 0.36)
+        path.lineTo(cx, y + h * 0.66)
+        path.lineTo(x + w * 0.78, y + h * 0.36)
+        painter.drawPath(path)
+
+    elif name == "chevron_up":
+        path = QPainterPath()
+        path.moveTo(x + w * 0.22, y + h * 0.64)
+        path.lineTo(cx, y + h * 0.34)
+        path.lineTo(x + w * 0.78, y + h * 0.64)
+        painter.drawPath(path)
+
+    elif name == "info":
+        painter.drawEllipse(QPointF(cx, cy), w * 0.35, h * 0.35)
+        painter.drawLine(QPointF(cx, y + h * 0.46), QPointF(cx, y + h * 0.70))
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QPointF(cx, y + h * 0.31), w * 0.055, h * 0.055)
+
+    elif name == "update":
+        arc_rect = QRectF(x + w * 0.18, y + h * 0.18, w * 0.64, h * 0.64)
+        painter.drawArc(arc_rect, 35 * 16, 290 * 16)
+        head = QPainterPath()
+        head.moveTo(x + w * 0.62, y + h * 0.17)
+        head.lineTo(x + w * 0.80, y + h * 0.22)
+        head.lineTo(x + w * 0.74, y + h * 0.40)
+        painter.drawPath(head)
+
+    elif name == "magnet":
+        path = QPainterPath()
+        path.moveTo(x + w * 0.26, y + h * 0.22)
+        path.lineTo(x + w * 0.26, y + h * 0.52)
+        path.arcTo(QRectF(x + w * 0.26, y + h * 0.30, w * 0.48, h * 0.48), 180, 180)
+        path.lineTo(x + w * 0.74, y + h * 0.22)
+        painter.drawPath(path)
+        painter.drawLine(QPointF(x + w * 0.20, y + h * 0.32), QPointF(x + w * 0.32, y + h * 0.32))
+        painter.drawLine(QPointF(x + w * 0.68, y + h * 0.32), QPointF(x + w * 0.80, y + h * 0.32))
+
     else:
         painter.drawEllipse(QPointF(cx, cy), w * 0.24, h * 0.24)
 

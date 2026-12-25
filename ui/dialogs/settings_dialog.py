@@ -1,4 +1,4 @@
-"""Tabbed Settings Modal: General, Auto-Categorization, Scheduler & Power, and Binary Manager."""
+"""Tabbed Settings Modal: General, Categories, Media & Cookies, Scheduler, Browser, and Engines."""
 
 from __future__ import annotations
 
@@ -25,8 +25,10 @@ from PySide6.QtWidgets import (
 )
 
 from core.categorizer import normalize_extension
+from core.cookie_manager import clear_managed_cookies, cookie_store_summary
 from core.models import AppSettings, CategoryRule, PostQueueAction
 from db.repository import DownloadRepository
+from ui.themes.theme_manager import style_button
 from ui.workers import BinaryCheckWorker
 from utils.binaries import BinaryManager, BinaryStatus
 
@@ -38,6 +40,8 @@ class SettingsDialog(QDialog):
         self,
         repository: DownloadRepository,
         binary_manager: BinaryManager,
+        *,
+        initial_tab: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -48,25 +52,32 @@ class SettingsDialog(QDialog):
         self._bin_worker: BinaryCheckWorker | None = None
 
         self.setWindowTitle("FluxDM Settings")
-        self.setMinimumSize(620, 440)
+        self.setMinimumSize(660, 470)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
         self.tabs = QTabWidget(self)
         root.addWidget(self.tabs, 1)
 
+        self._tab_indices: dict[str, int] = {}
         self._build_general_tab()
+        self._build_media_cookies_tab()
         self._build_categories_tab()
         self._build_scheduler_tab()
         self._build_browser_tab()
         self._build_engines_tab()
+
+        if initial_tab and initial_tab in self._tab_indices:
+            self.tabs.setCurrentIndex(self._tab_indices[initial_tab])
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
         save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
-        if save_btn is not None:
-            save_btn.setObjectName("AccentButton")
+        style_button(save_btn, "AccentButton")
         buttons.accepted.connect(self._save_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -80,6 +91,8 @@ class SettingsDialog(QDialog):
     def _build_general_tab(self) -> None:
         page = QWidget(self)
         form = QFormLayout(page)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setVerticalSpacing(10)
 
         dir_row = QHBoxLayout()
         self.edit_default_dir = QLineEdit(self._settings.default_download_dir, page)
@@ -115,8 +128,8 @@ class SettingsDialog(QDialog):
 
         self.combo_theme = QComboBox(page)
         self.combo_theme.addItem("System Default", "system")
-        self.combo_theme.addItem("Dark Theme", "dark")
-        self.combo_theme.addItem("Light Theme", "light")
+        self.combo_theme.addItem("Dark Theme (Midnight Obsidian)", "dark")
+        self.combo_theme.addItem("Light Theme (Alabaster Porcelain)", "light")
         idx = self.combo_theme.findData(self._settings.theme)
         self.combo_theme.setCurrentIndex(max(0, idx))
         form.addRow("Appearance Theme:", self.combo_theme)
@@ -129,15 +142,121 @@ class SettingsDialog(QDialog):
         self.chk_notify.setChecked(self._settings.notify_on_complete)
         form.addRow("Notifications:", self.chk_notify)
 
-        self.tabs.addTab(page, "General & Network")
+        self._tab_indices["general"] = self.tabs.addTab(page, "General && Network")
 
     # ------------------------------------------------------------------
-    # Tab 2: Auto-Categorization Rules
+    # Tab 2: Media & Cookies (Resolves YouTube Sign-In / Bot Warning)
+    # ------------------------------------------------------------------
+
+    def _build_media_cookies_tab(self) -> None:
+        page = QWidget(self)
+        form = QFormLayout(page)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setVerticalSpacing(11)
+
+        intro = QLabel(
+            "When YouTube or other media hosts show 'Sign in to confirm you're not a bot', "
+            "FluxDM can pass your signed-in browser cookies to yt-dlp (non-DRM streams only).",
+            page,
+        )
+        intro.setWordWrap(True)
+        form.addRow("Session Auth:", intro)
+
+        self.combo_cookie_source = QComboBox(page)
+        self.combo_cookie_source.addItem(
+            "Auto (Browser Extension Sync or Custom cookies.txt)",
+            "auto",
+        )
+        self.combo_cookie_source.addItem("Custom Netscape cookies.txt File", "file")
+        self.combo_cookie_source.addItem("Read Directly from Browser Profile", "browser")
+        self.combo_cookie_source.addItem("Disabled (Do Not Use Cookies)", "none")
+        c_idx = self.combo_cookie_source.findData(self._settings.cookie_source)
+        self.combo_cookie_source.setCurrentIndex(max(0, c_idx))
+        self.combo_cookie_source.currentIndexChanged.connect(self._sync_cookie_controls)
+        form.addRow("Cookie Mode:", self.combo_cookie_source)
+
+        self.combo_cookie_browser = QComboBox(page)
+        self.combo_cookie_browser.addItem("Firefox (Works while browser is open)", "firefox")
+        self.combo_cookie_browser.addItem("Microsoft Edge", "edge")
+        self.combo_cookie_browser.addItem("Google Chrome", "chrome")
+        self.combo_cookie_browser.addItem("Brave", "brave")
+        self.combo_cookie_browser.addItem("Chromium", "chromium")
+        b_idx = self.combo_cookie_browser.findData(self._settings.cookie_browser)
+        self.combo_cookie_browser.setCurrentIndex(max(0, b_idx))
+        self.combo_cookie_browser.currentIndexChanged.connect(self._refresh_cookie_summary)
+        form.addRow("Browser Profile:", self.combo_cookie_browser)
+
+        file_row = QHBoxLayout()
+        self.edit_cookie_file = QLineEdit(self._settings.cookie_file_path, page)
+        self.edit_cookie_file.setPlaceholderText("Optional path to exported Netscape cookies.txt")
+        self.edit_cookie_file.textChanged.connect(self._refresh_cookie_summary)
+        file_row.addWidget(self.edit_cookie_file, 1)
+        self.btn_browse_cookies = QPushButton("Browse...", page)
+        self.btn_browse_cookies.clicked.connect(self._browse_cookie_file)
+        file_row.addWidget(self.btn_browse_cookies)
+        form.addRow("cookies.txt File:", file_row)
+
+        status_row = QHBoxLayout()
+        self.lbl_cookie_status = QLabel("", page)
+        self.lbl_cookie_status.setWordWrap(True)
+        status_row.addWidget(self.lbl_cookie_status, 1)
+        self.btn_clear_cookies = QPushButton("Clear Synced Cookies", page)
+        self.btn_clear_cookies.clicked.connect(self._clear_extension_cookies)
+        status_row.addWidget(self.btn_clear_cookies)
+        form.addRow("Active Store:", status_row)
+
+        tip = QLabel(
+            "Recommended on Windows 10/11: Open YouTube in Chrome/Edge/Firefox with the "
+            "FluxDM Browser Extension installed and click 'Sync Media Cookies' (or right-click "
+            "any video page → 'Send Page / Video Stream to FluxDM...'). This avoids Windows "
+            "Chrome DPAPI database lock errors.",
+            page,
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #64748b; font-size: 12px;")
+        form.addRow("Quick Tip:", tip)
+
+        self._sync_cookie_controls()
+        self._tab_indices["cookies"] = self.tabs.addTab(page, "Media && Cookies")
+
+    def _sync_cookie_controls(self) -> None:
+        src = str(self.combo_cookie_source.currentData() or "auto")
+        self.combo_cookie_browser.setEnabled(src == "browser")
+        allow_file = src in {"auto", "file"}
+        self.edit_cookie_file.setEnabled(allow_file)
+        self.btn_browse_cookies.setEnabled(allow_file)
+        self._refresh_cookie_summary()
+
+    def _refresh_cookie_summary(self) -> None:
+        preview_settings = AppSettings(
+            cookie_source=str(self.combo_cookie_source.currentData() or "auto"),
+            cookie_browser=str(self.combo_cookie_browser.currentData() or "firefox"),
+            cookie_file_path=self.edit_cookie_file.text().strip(),
+        )
+        self.lbl_cookie_status.setText(cookie_store_summary(preview_settings))
+
+    def _browse_cookie_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Netscape cookies.txt File",
+            self.edit_cookie_file.text(),
+            "Cookie Files (*.txt);;All Files (*)",
+        )
+        if chosen:
+            self.edit_cookie_file.setText(chosen)
+
+    def _clear_extension_cookies(self) -> None:
+        clear_managed_cookies()
+        self._refresh_cookie_summary()
+
+    # ------------------------------------------------------------------
+    # Tab 3: Auto-Categorization Rules
     # ------------------------------------------------------------------
 
     def _build_categories_tab(self) -> None:
         page = QWidget(self)
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 14, 14, 14)
         layout.addWidget(
             QLabel(
                 "Edit target subfolder names and comma-separated file extensions per category:",
@@ -146,6 +265,7 @@ class SettingsDialog(QDialog):
         )
 
         self.cat_table = QTableWidget(len(self._categories), 3, page)
+        self.cat_table.verticalHeader().setVisible(False)
         self.cat_table.setHorizontalHeaderLabels(["Category", "Subfolder", "Extensions"])
         header = self.cat_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -164,15 +284,17 @@ class SettingsDialog(QDialog):
             self.cat_table.setItem(row, 2, ext_item)
 
         layout.addWidget(self.cat_table, 1)
-        self.tabs.addTab(page, "Categories")
+        self._tab_indices["categories"] = self.tabs.addTab(page, "Categories")
 
     # ------------------------------------------------------------------
-    # Tab 3: Queue Scheduler & Post-Download Action
+    # Tab 4: Queue Scheduler & Post-Download Action
     # ------------------------------------------------------------------
 
     def _build_scheduler_tab(self) -> None:
         page = QWidget(self)
         form = QFormLayout(page)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setVerticalSpacing(10)
 
         self.chk_schedule = QCheckBox("Only run queued downloads during scheduled hours", page)
         self.chk_schedule.setChecked(self._settings.schedule_enabled)
@@ -199,15 +321,17 @@ class SettingsDialog(QDialog):
         self.combo_post_action.setCurrentIndex(max(0, p_idx))
         form.addRow("When Queue Finishes:", self.combo_post_action)
 
-        self.tabs.addTab(page, "Scheduler & Power")
+        self._tab_indices["scheduler"] = self.tabs.addTab(page, "Scheduler && Power")
 
     # ------------------------------------------------------------------
-    # Tab 4: Browser Extension Integration
+    # Tab 5: Browser Extension Integration
     # ------------------------------------------------------------------
 
     def _build_browser_tab(self) -> None:
         page = QWidget(self)
         form = QFormLayout(page)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setVerticalSpacing(10)
 
         self.chk_browser_bridge = QCheckBox(
             "Enable local HTTP bridge for Chrome, Edge, Brave & Firefox extensions",
@@ -221,33 +345,37 @@ class SettingsDialog(QDialog):
         self.spin_bridge_port.setValue(self._settings.browser_bridge_port)
         form.addRow("Local Loopback Port:", self.spin_bridge_port)
 
-        guide = QLabel(
-            "Endpoint: http://127.0.0.1:"
-            f"{self._settings.browser_bridge_port}/api/v1/ping\n\n"
-            "Install the FluxDM Web Extension in Chrome / Edge / Brave / Firefox to "
-            "automatically catch downloads, right-click links, and send non-DRM page media "
-            "directly to FluxDM.",
-            page,
-        )
-        guide.setWordWrap(True)
-        form.addRow("How It Works:", guide)
+        self.lbl_bridge_guide = QLabel(page)
+        self.lbl_bridge_guide.setWordWrap(True)
+        form.addRow("How It Works:", self.lbl_bridge_guide)
+        self.spin_bridge_port.valueChanged.connect(self._update_bridge_guide_text)
+        self._update_bridge_guide_text(self._settings.browser_bridge_port)
 
-        self.tabs.addTab(page, "Browser Extension")
+        self._tab_indices["browser"] = self.tabs.addTab(page, "Browser Extension")
+
+    def _update_bridge_guide_text(self, port: int) -> None:
+        self.lbl_bridge_guide.setText(
+            f"Endpoint: http://127.0.0.1:{port}/api/v1/ping\n\n"
+            "Install the FluxDM Web Extension in Chrome / Edge / Brave / Firefox to "
+            "automatically catch downloads, magnet/.torrent links, right-click media, "
+            "and sync signed-in YouTube cookies directly to FluxDM."
+        )
 
     # ------------------------------------------------------------------
-    # Tab 4: Binary Manager (aria2c, yt-dlp, ffmpeg)
+    # Tab 6: Binary Manager (aria2c, yt-dlp, ffmpeg)
     # ------------------------------------------------------------------
 
     def _build_engines_tab(self) -> None:
         page = QWidget(self)
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 14, 14, 14)
 
         top = QHBoxLayout()
         self.lbl_bin_status = QLabel("Checking installed engines...", page)
         top.addWidget(self.lbl_bin_status, 1)
 
         self.btn_update_engines = QPushButton("Check / Update Engines", page)
-        self.btn_update_engines.setObjectName("AccentButton")
+        style_button(self.btn_update_engines, "AccentButton")
         self.btn_update_engines.clicked.connect(
             lambda: self._start_binary_scan(allow_network=True)
         )
@@ -255,6 +383,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(top)
 
         self.bin_table = QTableWidget(3, 4, page)
+        self.bin_table.verticalHeader().setVisible(False)
         self.bin_table.setHorizontalHeaderLabels(["Engine", "Status", "Version", "Location / Notes"])
         b_header = self.bin_table.horizontalHeader()
         b_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -269,7 +398,7 @@ class SettingsDialog(QDialog):
         lbl_bin_dir.setWordWrap(True)
         layout.addWidget(lbl_bin_dir)
 
-        self.tabs.addTab(page, "Engines (Binaries)")
+        self._tab_indices["engines"] = self.tabs.addTab(page, "Engines (Binaries)")
 
     def _browse_default_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -325,6 +454,9 @@ class SettingsDialog(QDialog):
             ),
             browser_integration_enabled=self.chk_browser_bridge.isChecked(),
             browser_bridge_port=int(self.spin_bridge_port.value()),
+            cookie_source=str(self.combo_cookie_source.currentData() or "auto"),
+            cookie_browser=str(self.combo_cookie_browser.currentData() or "firefox"),
+            cookie_file_path=self.edit_cookie_file.text().strip(),
         )
 
     def _save_and_accept(self) -> None:
@@ -347,6 +479,9 @@ class SettingsDialog(QDialog):
                 for part in ext_item.text().split(",")
                 if part.strip()
             ]
-            self._repo.save_category(CategoryRule(name=name, subfolder_name=sub, extensions=exts), sort_order=row)
+            self._repo.save_category(
+                CategoryRule(name=name, subfolder_name=sub, extensions=exts),
+                sort_order=row,
+            )
 
         self.accept()

@@ -1,13 +1,16 @@
-"""Theme Manager: syncs QPalette + QSS for Midnight Obsidian (Dark) and Alabaster Porcelain (Light)."""
+"""Theme Manager: syncs QPalette + QSS + HiDPI control glyphs for Dark and Light themes."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPalette, QPixmap
+from PySide6.QtWidgets import QApplication, QWidget
+
+from ui.icons import draw_glyph
+from utils.paths import get_cache_dir
 
 THEMES_DIR = Path(__file__).resolve().parent
 
@@ -22,6 +25,56 @@ def _resolve_qss_path(filename: str) -> Path:
         if bundled.is_file():
             return bundled
     return direct
+
+
+def _ensure_qss_control_icons() -> Path:
+    """Materialize crisp 2x HiDPI PNG chevrons & checkmarks for QSS url(...) subcontrols."""
+    icons_dir = get_cache_dir(ensure_exists=True) / "qss_icons_v22"
+    icons_dir.mkdir(parents=True, exist_ok=True)
+
+    specs: tuple[tuple[str, str, str, int, float], ...] = (
+        ("chevron_down_dark.png", "chevron_down", "#94A3B8", 24, 2.5),
+        ("chevron_down_dark_disabled.png", "chevron_down", "#475569", 24, 2.4),
+        ("chevron_up_dark.png", "chevron_up", "#94A3B8", 20, 2.4),
+        ("chevron_down_spin_dark.png", "chevron_down", "#94A3B8", 20, 2.4),
+        ("chevron_down_light.png", "chevron_down", "#475569", 24, 2.5),
+        ("chevron_down_light_disabled.png", "chevron_down", "#94A3B8", 24, 2.4),
+        ("chevron_up_light.png", "chevron_up", "#475569", 20, 2.4),
+        ("chevron_down_spin_light.png", "chevron_down", "#475569", 20, 2.4),
+        ("check_white.png", "check", "#FFFFFF", 24, 3.0),
+    )
+
+    for filename, glyph_name, color_hex, px_size, stroke in specs:
+        out_path = icons_dir / filename
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            continue
+        px = QPixmap(px_size, px_size)
+        px.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(px)
+        draw_glyph(
+            painter,
+            glyph_name,
+            QRectF(1.0, 1.0, float(px_size - 2), float(px_size - 2)),
+            color_hex,
+            stroke=stroke,
+        )
+        painter.end()
+        px.save(str(out_path), "PNG")
+
+    return icons_dir
+
+
+def style_button(button: QWidget | None, object_name: str = "AccentButton") -> None:
+    """Assign QSS objectName and immediately re-polish widget style."""
+    if button is None:
+        return
+    button.setObjectName(object_name)
+    st = button.style()
+    if st is not None:
+        st.unpolish(button)
+        st.polish(button)
+    button.updateGeometry()
+    button.update()
 
 
 def detect_system_theme() -> str:
@@ -102,7 +155,9 @@ class ThemeManager:
 
         qss_file = _resolve_qss_path("dark.qss" if effective == "dark" else "light.qss")
         if qss_file.is_file():
-            return qss_file.read_text(encoding="utf-8")
+            raw_qss = qss_file.read_text(encoding="utf-8")
+            icons_posix = _ensure_qss_control_icons().as_posix()
+            return raw_qss.replace("{{QSS_ICONS}}", icons_posix)
         return ""
 
     def apply(self, app_or_widget: QApplication, theme_mode: str = "system") -> str:

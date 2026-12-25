@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from core.models import MediaMetadata, MediaOptions
 from core.router import sanitize_filename
 from ui.table_model import format_eta
+from ui.themes.theme_manager import style_button
 
 
 @dataclass(slots=True)
@@ -46,9 +47,10 @@ class VideoPickerDialog(QDialog):
         super().__init__(parent)
         self._meta = metadata
         self.setWindowTitle("Video & Audio Stream Options")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(530)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
         # Header info
@@ -68,9 +70,12 @@ class VideoPickerDialog(QDialog):
             meta_lbl = QLabel("  ·  ".join(sub_parts), self)
             root.addWidget(meta_lbl)
 
-        # Stream quality & format options
-        form_box = QGroupBox("Stream Format & Quality", self)
+        # Stream quality & format options (use '&&' so Qt QGroupBox does not eat '&' as a mnemonic)
+        form_box = QGroupBox("Stream Format && Quality", self)
         form = QFormLayout(form_box)
+        form.setContentsMargins(14, 16, 14, 14)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
 
         self.chk_audio_only = QCheckBox("Extract Audio Only (MP3 / M4A)", self)
         self.chk_audio_only.toggled.connect(self._sync_mode_widgets)
@@ -86,6 +91,7 @@ class VideoPickerDialog(QDialog):
         self.combo_container = QComboBox(self)
         self.combo_container.addItem("MP4 (Universal)", "mp4")
         self.combo_container.addItem("MKV (Matroska)", "mkv")
+        self.combo_container.addItem("WebM", "webm")
         form.addRow("Video Container:", self.combo_container)
 
         self.combo_audio_format = QComboBox(self)
@@ -94,13 +100,17 @@ class VideoPickerDialog(QDialog):
         form.addRow("Audio Format:", self.combo_audio_format)
 
         sub_row = QHBoxLayout()
+        sub_row.setSpacing(10)
         self.chk_subtitles = QCheckBox("Embed Subtitles", self)
+        self.chk_subtitles.toggled.connect(
+            lambda _: self._sync_mode_widgets(self.chk_audio_only.isChecked())
+        )
         sub_row.addWidget(self.chk_subtitles)
         self.combo_sub_lang = QComboBox(self)
         langs = metadata.subtitle_langs or ["en"]
         for lang in langs:
             self.combo_sub_lang.addItem(lang, lang)
-        sub_row.addWidget(self.combo_sub_lang)
+        sub_row.addWidget(self.combo_sub_lang, 1)
         form.addRow("Subtitles:", sub_row)
 
         root.addWidget(form_box)
@@ -141,7 +151,7 @@ class VideoPickerDialog(QDialog):
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
             ok_btn.setText("Download Selected")
-            ok_btn.setObjectName("AccentButton")
+            style_button(ok_btn, "AccentButton")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -152,7 +162,7 @@ class VideoPickerDialog(QDialog):
         self.combo_resolution.setEnabled(not audio_only)
         self.combo_container.setEnabled(not audio_only)
         self.chk_subtitles.setEnabled(not audio_only)
-        self.combo_sub_lang.setEnabled(not audio_only)
+        self.combo_sub_lang.setEnabled((not audio_only) and self.chk_subtitles.isChecked())
         self.combo_audio_format.setEnabled(audio_only)
 
     def _set_all_playlist_checks(self, state: Qt.CheckState) -> None:
@@ -183,6 +193,7 @@ class VideoPickerDialog(QDialog):
                 if item.checkState() != Qt.CheckState.Checked:
                     continue
                 entry = item.data(Qt.ItemDataRole.UserRole)
+                pl_idx = entry.index if entry.url == self._meta.url else None
                 opts = MediaOptions(
                     format_id=base.format_id,
                     resolution=base.resolution,
@@ -191,7 +202,7 @@ class VideoPickerDialog(QDialog):
                     audio_format=base.audio_format,
                     embed_subtitles=base.embed_subtitles,
                     subtitle_langs=list(base.subtitle_langs),
-                    playlist_index=entry.index,
+                    playlist_index=pl_idx,
                     playlist_title=self._meta.title,
                 )
                 fname = sanitize_filename(f"{entry.index:02d} - {entry.title}.{ext}")
