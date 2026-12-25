@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v2.1.0)"
+        description: "Release tag to build and publish (e.g. v2.2.0)"
         required: true
-        default: "v2.1.0"
+        default: "v2.2.0"
 
 permissions:
   contents: write
@@ -184,7 +184,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
-            TAG_NAME="${INPUT_TAG:-v2.1.0}"
+            TAG_NAME="${INPUT_TAG:-v2.2.0}"
           fi
 
           python3 scripts/package_extension.py --out-dir dist_artifacts --tag "${TAG_NAME}"
@@ -194,7 +194,14 @@ jobs:
           cat SHA256SUMS.txt
 
           cat > release_notes.md <<EOF
-          ## FluxDM ${TAG_NAME} — Windows 10/11, Linux & Browser Extension Release
+          ## FluxDM ${TAG_NAME} — BitTorrent/Magnet, In-App Self-Updater, YouTube Cookie Sync & UI Polish
+
+          ### What's New
+          - **BitTorrent & Magnet Downloading:** Native \`.torrent\` file (open or drag-and-drop) and \`magnet:?xt=urn:btih:...\` link downloading powered by \`aria2c\` DHT, PEX, LPD, and pure-Python bencode inspection.
+          - **In-App Silent Self-Updater:** Click **Update** in the header bar to check GitHub Releases, verify SHA-256 checksums, and upgrade FluxDM silently in-place without re-running a Setup wizard.
+          - **YouTube / Media Session Cookie Sync:** Resolve YouTube *"Sign in to confirm you're not a bot"* prompts in one click via the **FluxDM Browser Extension** (*Sync Media Cookies* / *Send Tab*) or **Settings → Media & Cookies** (\`cookies.txt\` / browser profile).
+          - **About Window & Safe Remove Dialog:** New **About FluxDM** window (version, developer, runtime info) and **Confirm Remove** dialog with explicit **Remove Task Only** vs **Remove Task & File(s)** options.
+          - **Windows 11 & Linux UI Fixes:** Crisp HiDPI \`QComboBox\` & \`QSpinBox\` chevron arrows, custom \`QCheckBox\` checkmarks, polished primary accent buttons, disabled control states, and duplicate-filename protection.
 
           ### Windows 10 / 11 (64-bit) — Ready to Install
           - **\`FluxDM-Setup-${TAG_NAME}-win64.exe\` (Recommended Windows Installer):**
@@ -206,7 +213,7 @@ jobs:
 
           ### Browser Link-Catcher Extensions (Chrome, Edge, Brave, Opera & Firefox)
           - **\`FluxDM-Browser-Extension-${TAG_NAME}-chrome-edge.zip\`:**
-            Extract and load via \`chrome://extensions\` or \`edge://extensions\` (*Developer mode* → *Load unpacked*), or upload directly to Chrome Web Store / Microsoft Edge Add-ons.
+            Extract and load via \`chrome://extensions\` or \`edge://extensions\` (*Developer mode* → *Load unpacked*). Includes automatic \`.torrent\`/magnet catching and **Sync Media Cookies**.
           - **\`FluxDM-Browser-Extension-${TAG_NAME}-firefox.zip\`:**
             Firefox Manifest V3 extension package.
 

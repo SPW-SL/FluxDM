@@ -26,12 +26,12 @@ EXTENSION_RUNTIME_FILES: tuple[str, ...] = (
 def build_extension_archives(
     out_dir: Path,
     *,
-    tag_name: str = "v2.1.0",
+    tag_name: str = "v2.2.0",
 ) -> tuple[Path, Path]:
     """Build Chrome/Edge Web Store .zip and Firefox Add-ons .zip packages."""
     manifest_path = EXT_DIR / "manifest.json"
     base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    raw_version = tag_name.lstrip("v") or base_manifest.get("version", "2.1.0")
+    raw_version = tag_name.lstrip("v") or base_manifest.get("version", "2.2.0")
     base_manifest["version"] = raw_version
 
     for rel in EXTENSION_RUNTIME_FILES:
@@ -71,7 +71,7 @@ def build_extension_archives(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Package FluxDM Browser Extension ZIPs")
     parser.add_argument("--out-dir", type=Path, default=PROJECT_ROOT / "dist")
-    parser.add_argument("--tag", type=str, default="v2.1.0")
+    parser.add_argument("--tag", type=str, default="v2.2.0")
     args = parser.parse_args(argv)
 
     chrome_zip, firefox_zip = build_extension_archives(args.out_dir, tag_name=args.tag)

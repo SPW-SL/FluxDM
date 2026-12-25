@@ -13,30 +13,30 @@ Download the latest ready-to-run installer or portable executable from [**GitHub
 
 ### Windows 10 / 11 (64-bit)
 - **Recommended Installer (`FluxDM-Setup-v*-win64.exe`):**
-  1. Download **`FluxDM-Setup-v2.1.0-win64.exe`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
+  1. Download **`FluxDM-Setup-v2.2.0-win64.exe`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
   2. Double-click to run the Setup Wizard (works **without** Administrator rights for per-user install, or system-wide as Admin).
-  3. Includes **`aria2c.exe`**, **`ffmpeg.exe`**, and **`yt-dlp.exe`** pre-bundled out of the box, creates Start Menu & optional Desktop shortcuts, and registers a clean Windows Uninstaller.
+  3. Includes **`aria2c.exe`**, **`ffmpeg.exe`**, and **`yt-dlp.exe`** pre-bundled out of the box, creates Start Menu & optional Desktop shortcuts, and supports **1-click silent in-app updates** for all future releases.
 - **Zero-Install Portable Options:**
-  - **`FluxDM-v2.1.0-win64-portable.exe`** — Single standalone `.exe` (bundles `aria2c.exe` + `yt-dlp.exe`; double-click and run anywhere).
-  - **`FluxDM-v2.1.0-win64-portable.zip`** — Full portable folder archive with instant startup and bundled `aria2c.exe`, `ffmpeg.exe`, and `yt-dlp.exe`.
+  - **`FluxDM-v2.2.0-win64-portable.exe`** — Single standalone `.exe` (bundles `aria2c.exe` + `yt-dlp.exe`; double-click and run anywhere).
+  - **`FluxDM-v2.2.0-win64-portable.zip`** — Full portable folder archive with instant startup and bundled `aria2c.exe`, `ffmpeg.exe`, and `yt-dlp.exe`.
 
 ### Browser Link-Catcher Extension (Chrome, Edge, Brave, Opera & Firefox)
 - **Chrome / Edge / Brave / Opera (`FluxDM-Browser-Extension-v*-chrome-edge.zip`):**
-  1. Download and extract **`FluxDM-Browser-Extension-v2.1.0-chrome-edge.zip`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
+  1. Download and extract **`FluxDM-Browser-Extension-v2.2.0-chrome-edge.zip`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
   2. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
-  3. With FluxDM Desktop running, matching browser downloads, right-click links, and current-tab media links are handed off automatically over `127.0.0.1:16888`.
+  3. With FluxDM Desktop running, matching browser downloads, `.torrent` & `magnet:` links, right-click links, and YouTube/media session cookies (*Sync Media Cookies*) are handed off securely over `127.0.0.1:16888`.
 - **Firefox (`FluxDM-Browser-Extension-v*-firefox.zip`):** Load via `about:debugging#/runtime/this-firefox` or sign on [Firefox Add-ons](https://addons.mozilla.org/developers/).
 - **Publishing to Chrome Web Store / Edge Add-ons:** See [browser-extension/STORE_SUBMISSION_GUIDE.md](browser-extension/STORE_SUBMISSION_GUIDE.md) and [browser-extension/PRIVACY_POLICY.md](browser-extension/PRIVACY_POLICY.md).
 
 ### Linux (`x86_64` — Ubuntu, Fedora, Arch)
 - **Universal AppImage (`FluxDM-v*-linux-x86_64.AppImage`):**
   ```bash
-  chmod +x FluxDM-v2.1.0-linux-x86_64.AppImage
-  ./FluxDM-v2.1.0-linux-x86_64.AppImage
+  chmod +x FluxDM-v2.2.0-linux-x86_64.AppImage
+  ./FluxDM-v2.2.0-linux-x86_64.AppImage
   ```
 - **Tarball + Desktop Menu Installer (`FluxDM-v*-linux-x86_64.tar.gz`):**
   ```bash
-  tar -xzf FluxDM-v2.1.0-linux-x86_64.tar.gz
+  tar -xzf FluxDM-v2.2.0-linux-x86_64.tar.gz
   cd FluxDM-linux-x86_64 && ./install_linux.sh
   ```
 
@@ -45,17 +45,18 @@ Download the latest ready-to-run installer or portable executable from [**GitHub
 ## Features
 
 - **Parallel Multi-Connection Engine:** Up to **16 simultaneous connections per file** (default 8) and configurable concurrent queue slots (default 3) powered by a managed local `aria2c` JSON-RPC 2.0 daemon—with an automatic pure-Python `httpx` + `asyncio` HTTP `Range` segmented fallback when `aria2c` is not installed.
-- **Smart URL Router (`core/router.py`):** Asynchronously probes URLs via `HEAD` (with automatic `GET Range: bytes=0-0` fallback and RFC 5987 `Content-Disposition` parsing) to route direct binaries/archives/media to the parallel file engine and web video pages or `.m3u8`/`.mpd` manifests to `yt-dlp`, with manual user override.
-- **Non-DRM Video, Audio & Playlist Picker:** Select resolution (`Best`, `1080p`, `720p`, etc.), container (`MP4` / `MKV`), audio-only extraction (`MP3` / `M4A`), subtitle embedding, and individual playlist items. Strictly enforces non-DRM extraction only.
-- **Pause, Resume & Crash Recovery:** Persists queue state and byte-range segment progress in SQLite (`WAL` mode) via `platformdirs` so interrupted transfers recover cleanly on the next launch.
+- **BitTorrent & Magnet Link Support:** Download `.torrent` files (via **Open .torrent...**, drag-and-drop, or browser catch) and `magnet:?xt=urn:btih:...` URIs with DHT, Peer Exchange (PEX), Local Peer Discovery (LPD), and pure-Python bencode inspection.
+- **In-App Silent Self-Updater:** Built-in **Update** window checks GitHub Releases, verifies `SHA256SUMS.txt`, and upgrades FluxDM silently in-place without manually downloading or clicking through a Setup wizard again.
+- **YouTube / Media Session Cookie Sync:** Resolve YouTube *"Sign in to confirm you're not a bot"* prompts via one-click **Sync Media Cookies** in the FluxDM Browser Extension or **Settings → Media & Cookies** (`cookies.txt` / browser profile).
+- **Smart URL Router (`core/router.py`):** Asynchronously probes URLs, magnets, and `.torrent` files to route direct binaries/archives, BitTorrent swarms, and web video pages or `.m3u8`/`.mpd` manifests automatically.
+- **Non-DRM Video, Audio & Playlist Picker:** Select resolution (`Best`, `1080p`, `720p`, etc.), container (`MP4` / `MKV` / `WebM`), audio-only extraction (`MP3` / `M4A`), subtitle embedding, and individual playlist items. Strictly enforces non-DRM extraction only.
+- **Pause, Resume, Safe Remove & Crash Recovery:** Persists queue state and byte-range segment progress in SQLite (`WAL` mode) via `platformdirs`, with a confirmation modal distinguishing **Remove Task Only** vs **Remove Task & File(s)**.
 - **Visual Segment Progress Drawer:** Click any row to inspect its source URL, target path, live per-connection visual segment bars, per-task speed limit, and one-click `Open File` / `Open Folder` actions.
-- **Batch Downloads & Clipboard Monitor:** Paste multi-line URL lists, import `.txt` lists, or toggle the optional toolbar Clipboard Monitor for non-intrusive URL detection.
+- **Batch Downloads & Clipboard Monitor:** Paste multi-line HTTP/HTTPS & `magnet:?` lists, import `.txt` lists, or toggle the optional toolbar Clipboard Monitor.
 - **Global & Per-Download Speed Limiter:** Throttle overall bandwidth from the status bar/toolbar or cap individual transfers on the fly.
 - **Auto-Categorization:** Automatically organizes downloads into `Videos`, `Music`, `Documents`, `Compressed`, `Programs`, and `Other` subfolders (fully customizable in Settings).
-- **Queue Scheduler & Post-Queue Power Actions:** Restrict active transfers to a scheduled time window (supports overnight schedules) and trigger `Notify`, `Sleep`, or `Shutdown` when the queue finishes using OS-safe Windows and Linux commands.
-- **Checksum Verifier:** Right-click any completed download to compute streaming `SHA-256` and `MD5` digests off-thread and compare against an expected hash.
-- **Binary Manager:** Detects `aria2c`, `yt-dlp`, and `ffmpeg` across bundled `bin/`, user data `bin/`, and `PATH`, with a one-click **Check / Update Engines** button in Settings.
-- **Dark & Light Themes:** Fluent/Material-inspired Dark and Light QSS themes with automatic OS theme detection.
+- **Queue Scheduler & Post-Queue Power Actions:** Restrict active transfers to a scheduled time window and trigger `Notify`, `Sleep`, or `Shutdown` when the queue finishes.
+- **Checksum Verifier & About Window:** Compute streaming `SHA-256` / `MD5` digests off-thread, inspect software/developer/runtime details in **About FluxDM (`F1`)**, and switch smoothly between **Midnight Obsidian (Dark)** and **Alabaster Porcelain (Light)** themes.
 
 ---
 

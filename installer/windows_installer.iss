@@ -2,11 +2,11 @@
 ; Produces FluxDM-Setup-v<AppVersion>-win64.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.0"
+  #define MyAppVersion "2.2.0"
 #endif
 
 #define MyAppName "FluxDM"
-#define MyAppPublisher "FluxDM Open Source"
+#define MyAppPublisher "SPW-SL (FluxDM Open Source)"
 #define MyAppURL "https://github.com/SPW-SL/FluxDM"
 #define MyAppExeName "FluxDM.exe"
 
