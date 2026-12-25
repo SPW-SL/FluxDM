@@ -228,6 +228,8 @@ class AppSettings:
     schedule_start_time: str = "01:00"
     schedule_stop_time: str = "07:00"
     post_queue_action: str = PostQueueAction.NONE.value
+    browser_integration_enabled: bool = True
+    browser_bridge_port: int = 16888
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -240,4 +242,5 @@ class AppSettings:
         instance.max_concurrent_downloads = max(1, min(16, int(instance.max_concurrent_downloads)))
         instance.default_connections = max(1, min(16, int(instance.default_connections)))
         instance.global_speed_limit_kbps = max(0, int(instance.global_speed_limit_kbps))
+        instance.browser_bridge_port = max(1024, min(65535, int(instance.browser_bridge_port)))
         return instance
