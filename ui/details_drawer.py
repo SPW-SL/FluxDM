@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -131,11 +132,13 @@ class DetailsDrawer(QFrame):
         header_row.addWidget(lbl_cap)
 
         self.spin_task_limit = QSpinBox(self)
+        self.spin_task_limit.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_task_limit.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.spin_task_limit.setRange(0, 1_000_000)
         self.spin_task_limit.setSingleStep(128)
         self.spin_task_limit.setSpecialValueText("Unlimited")
         self.spin_task_limit.setSuffix(" KB/s")
-        self.spin_task_limit.setFixedWidth(122)
+        self.spin_task_limit.setFixedWidth(116)
         header_row.addWidget(self.spin_task_limit)
 
         self.btn_apply_limit = QPushButton("Apply", self)
