@@ -20,36 +20,40 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import AppSettings
+from core.torrent_utils import is_magnet_uri
+from ui.themes.theme_manager import style_button
 
 
 def parse_url_lines(raw_text: str) -> list[str]:
-    """Extract unique HTTP/HTTPS URLs from multi-line text while preserving order."""
+    """Extract unique HTTP/HTTPS and magnet:? URLs from multi-line text while preserving order."""
     seen: set[str] = set()
     urls: list[str] = []
     for line in raw_text.splitlines():
         cleaned = line.strip()
         if not cleaned or cleaned.startswith("#"):
             continue
-        if cleaned.startswith(("http://", "https://")) and cleaned not in seen:
+        is_valid = cleaned.startswith(("http://", "https://")) or is_magnet_uri(cleaned)
+        if is_valid and cleaned not in seen:
             seen.add(cleaned)
             urls.append(cleaned)
     return urls
 
 
 class BatchDownloadDialog(QDialog):
-    """Modal for pasting a list of URLs or importing a .txt URL list."""
+    """Modal for pasting a list of URLs / magnets or importing a .txt URL list."""
 
     def __init__(self, settings: AppSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
         self.setWindowTitle("Batch Download")
-        self.setMinimumSize(540, 380)
+        self.setMinimumSize(550, 390)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
 
         top_row = QHBoxLayout()
-        top_row.addWidget(QLabel("Paste HTTP/HTTPS URLs (one per line):", self), 1)
+        top_row.addWidget(QLabel("Paste HTTP/HTTPS or magnet:? links (one per line):", self), 1)
         self.btn_import = QPushButton("Import .txt List...", self)
         self.btn_import.clicked.connect(self._import_txt_file)
         top_row.addWidget(self.btn_import)
@@ -59,7 +63,7 @@ class BatchDownloadDialog(QDialog):
         self.text_urls.setPlaceholderText(
             "https://example.com/archive-part1.zip\n"
             "https://example.com/archive-part2.zip\n"
-            "https://example.com/video.mp4"
+            "magnet:?xt=urn:btih:..."
         )
         self.text_urls.textChanged.connect(self._update_count_label)
         root.addWidget(self.text_urls, 1)
@@ -89,7 +93,7 @@ class BatchDownloadDialog(QDialog):
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
             ok_btn.setText("Queue All")
-            ok_btn.setObjectName("AccentButton")
+            style_button(ok_btn, "AccentButton")
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)

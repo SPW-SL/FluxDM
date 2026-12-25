@@ -15,17 +15,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-HTTP_URL_RE = re.compile(r"https?://[^\s<>'\"]+", flags=re.IGNORECASE)
+from core.torrent_utils import is_magnet_uri
+
+HTTP_URL_RE = re.compile(r"(?:https?://|magnet:\?)[^\s<>'\"]+", flags=re.IGNORECASE)
 
 
 def extract_first_http_url(text: str) -> str | None:
-    """Extract a valid HTTP/HTTPS URL from clipboard text if present."""
+    """Extract a valid HTTP/HTTPS or BitTorrent magnet:? URI from clipboard text if present."""
     if not text or len(text) > 4096:
         return None
     match = HTTP_URL_RE.search(text.strip())
     if not match:
         return None
     candidate = match.group(0).rstrip(".,;)")
+    if is_magnet_uri(candidate):
+        return candidate
     parsed = urlparse(candidate)
     if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
         return candidate

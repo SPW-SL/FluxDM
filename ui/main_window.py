@@ -5,7 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
+    QIcon,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -27,13 +35,19 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import DownloadStatus, DownloadTask, PostQueueAction
+from core.torrent_utils import is_magnet_uri, is_torrent_file_path
+from core.updater import UpdateCheckResult
+from core.version import __version__
 from db.repository import DownloadRepository
-from ui.clipboard_watcher import ClipboardToastBanner, ClipboardUrlWatcher
+from ui.clipboard_watcher import ClipboardToastBanner, ClipboardUrlWatcher, extract_first_http_url
 from ui.details_drawer import DetailsDrawer
+from ui.dialogs.about_dialog import AboutDialog
 from ui.dialogs.add_url_dialog import AddUrlDialog
 from ui.dialogs.batch_dialog import BatchDownloadDialog
 from ui.dialogs.checksum_dialog import ChecksumDialog
+from ui.dialogs.remove_dialog import RemoveChoice, RemoveDownloadDialog
 from ui.dialogs.settings_dialog import SettingsDialog
+from ui.dialogs.update_dialog import UpdateDialog
 from ui.icons import brand_logo_pixmap
 from ui.sidebar import CollapsibleSidebar
 from ui.table_model import (
@@ -53,10 +67,10 @@ from ui.table_model import (
     format_bytes,
     format_speed,
 )
-from ui.themes.theme_manager import ThemeManager
+from ui.themes.theme_manager import ThemeManager, style_button
 from ui.toolbar import MainToolBar
 from ui.tray import TrayController
-from ui.workers import BinaryCheckWorker, EngineBridge
+from ui.workers import BinaryCheckWorker, EngineBridge, UpdateCheckWorker
 from utils.binaries import BinaryManager, BinaryStatus
 from utils.desktop import open_file_natively, reveal_in_file_manager
 from utils.paths import get_asset_path
@@ -88,11 +102,14 @@ class MainWindow(QMainWindow):
         self._force_quit = smoke_mode
         self._theme_manager = ThemeManager()
         self._startup_bin_worker: BinaryCheckWorker | None = None
+        self._startup_update_worker: UpdateCheckWorker | None = None
+        self._latest_update_result: UpdateCheckResult | None = None
         self._active_view_label = "All Downloads"
         self._all_tasks_cache: list[DownloadTask] = []
 
-        self.setWindowTitle("FluxDM")
-        self.resize(1160, 700)
+        self.setWindowTitle(f"FluxDM v{__version__}")
+        self.resize(1180, 700)
+        self.setAcceptDrops(True)
         icon_file = get_asset_path("fluxdm.png")
         if icon_file is not None:
             self.setWindowIcon(QIcon(str(icon_file)))
@@ -218,6 +235,7 @@ class MainWindow(QMainWindow):
         self.bridge.start()
         if not smoke_mode:
             self._run_initial_binary_check()
+            self._run_startup_update_check()
 
     def _build_empty_state_widget(self) -> QWidget:
         page = QWidget(self.workspace_card)
@@ -236,7 +254,7 @@ class MainWindow(QMainWindow):
         vbox.addWidget(title)
 
         sub = QLabel(
-            "Paste a direct file archive, installer, or non-DRM video stream link to begin.",
+            "Paste a direct file, video stream, magnet:? link, or drop a .torrent file to begin.",
             page,
         )
         sub.setObjectName("EmptyStateSubtitle")
@@ -244,7 +262,7 @@ class MainWindow(QMainWindow):
         vbox.addWidget(sub)
 
         cta = QPushButton("+ New Download", page)
-        cta.setObjectName("AccentButton")
+        style_button(cta, "AccentButton")
         cta.setFixedWidth(168)
         cta.setCursor(Qt.CursorShape.PointingHandCursor)
         cta.clicked.connect(lambda: self.open_add_url_dialog())
@@ -284,12 +302,14 @@ class MainWindow(QMainWindow):
         self.toolbar.batch_requested.connect(self.open_batch_dialog)
         self.toolbar.resume_requested.connect(self._resume_selected_or_all)
         self.toolbar.pause_requested.connect(self._pause_selected_or_all)
-        self.toolbar.remove_requested.connect(lambda: self._remove_selected(delete_files=False))
+        self.toolbar.remove_requested.connect(lambda: self._prompt_remove_tasks())
         self.toolbar.speed_limit_toggled.connect(self._on_speed_limit_toggled)
         self.toolbar.clipboard_monitor_toggled.connect(self._on_clipboard_toggled)
         self.toolbar.search_text_changed.connect(self._on_search_changed)
         self.toolbar.theme_cycle_requested.connect(self.toggle_theme_quick)
-        self.toolbar.settings_requested.connect(self.open_settings_dialog)
+        self.toolbar.update_requested.connect(self.open_update_dialog)
+        self.toolbar.settings_requested.connect(lambda: self.open_settings_dialog())
+        self.toolbar.about_requested.connect(self.open_about_dialog)
 
         QShortcut(QKeySequence("Ctrl+N"), self, activated=lambda: self.open_add_url_dialog())
         QShortcut(
@@ -297,6 +317,12 @@ class MainWindow(QMainWindow):
             self,
             activated=lambda: self.toolbar.search_edit.setFocus(),
         )
+        QShortcut(
+            QKeySequence(Qt.Key.Key_Delete),
+            self,
+            activated=lambda: self._prompt_remove_tasks(),
+        )
+        QShortcut(QKeySequence("F1"), self, activated=self.open_about_dialog)
 
         self.sidebar.filter_changed.connect(self._on_sidebar_filter_changed)
         self.table_view.clicked.connect(self._on_row_clicked)
@@ -310,6 +336,8 @@ class MainWindow(QMainWindow):
         self.tray.show_window_requested.connect(self._restore_from_tray)
         self.tray.resume_all_requested.connect(self.bridge.resume_all)
         self.tray.pause_all_requested.connect(self.bridge.pause_all)
+        self.tray.check_updates_requested.connect(self._open_update_from_tray)
+        self.tray.about_requested.connect(self._open_about_from_tray)
         self.tray.quit_requested.connect(self.quit_application)
 
         self.bridge.tasks_updated.connect(self._on_tasks_updated)
@@ -408,6 +436,64 @@ class MainWindow(QMainWindow):
         ]
         self.lbl_engine_info.setText("  ·  ".join(parts))
 
+    def _run_startup_update_check(self) -> None:
+        worker = UpdateCheckWorker(self)
+        worker.check_finished.connect(self._on_startup_update_checked)
+        self._startup_update_worker = worker
+        worker.start()
+
+    def _on_startup_update_checked(self, result: object) -> None:
+        if isinstance(result, UpdateCheckResult):
+            self._latest_update_result = result
+            if result.update_available:
+                self.toolbar.set_update_available(result.latest_version)
+                self.statusBar().showMessage(
+                    f"FluxDM v{result.latest_version} is available! Click 'Update' in the toolbar to upgrade.",
+                    8000,
+                )
+
+    def _open_update_from_tray(self) -> None:
+        self._restore_from_tray()
+        self.open_update_dialog()
+
+    def _open_about_from_tray(self) -> None:
+        self._restore_from_tray()
+        self.open_about_dialog()
+
+    # ------------------------------------------------------------------
+    # Drag-and-Drop (.torrent files, HTTP/HTTPS URLs, magnet:? links)
+    # ------------------------------------------------------------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and (mime.hasUrls() or mime.hasText()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is None:
+            return
+        if mime.hasUrls():
+            for qurl in mime.urls():
+                if qurl.isLocalFile():
+                    local_file = qurl.toLocalFile()
+                    if is_torrent_file_path(local_file):
+                        self.open_add_url_dialog(local_file)
+                        event.acceptProposedAction()
+                        return
+                raw = qurl.toString()
+                if raw.startswith(("http://", "https://")) or is_magnet_uri(raw):
+                    self.open_add_url_dialog(raw)
+                    event.acceptProposedAction()
+                    return
+        if mime.hasText():
+            extracted = extract_first_http_url(mime.text())
+            if extracted:
+                self.open_add_url_dialog(extracted)
+                event.acceptProposedAction()
+
     # ------------------------------------------------------------------
     # Dialog Workflows
     # ------------------------------------------------------------------
@@ -418,6 +504,7 @@ class MainWindow(QMainWindow):
             self.bridge,
             settings,
             initial_url=initial_url,
+            on_open_cookie_settings=lambda: self.open_settings_dialog(initial_tab="cookies"),
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -437,8 +524,13 @@ class MainWindow(QMainWindow):
                 connections=dlg.connections(),
             )
 
-    def open_settings_dialog(self) -> None:
-        dlg = SettingsDialog(self._repo, self._binary_manager, parent=self)
+    def open_settings_dialog(self, *, initial_tab: str = "") -> None:
+        dlg = SettingsDialog(
+            self._repo,
+            self._binary_manager,
+            initial_tab=initial_tab,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             settings = self._repo.get_settings()
             app = QApplication.instance()
@@ -448,12 +540,28 @@ class MainWindow(QMainWindow):
             self._refresh_theme_icons()
             self.bridge.reload_settings_and_categories()
 
+    def open_update_dialog(self) -> None:
+        dlg = UpdateDialog(
+            initial_result=self._latest_update_result,
+            on_quit_for_update=self.quit_application,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_about_dialog(self) -> None:
+        dlg = AboutDialog(
+            bridge_port=self.bridge.browser_bridge_port,
+            parent=self,
+        )
+        dlg.check_updates_requested.connect(self.open_update_dialog)
+        dlg.exec()
+
     def open_checksum_dialog(self, task: DownloadTask) -> None:
         if not task.target_path.is_file():
             QMessageBox.warning(
                 self,
                 "File Not Found",
-                f"Cannot compute checksum because file does not exist:\n{task.target_path}",
+                f"Cannot compute checksum because file does not exist (or is a multi-file folder):\n{task.target_path}",
             )
             return
 
@@ -497,14 +605,36 @@ class MainWindow(QMainWindow):
         else:
             self.bridge.pause_all()
 
-    def _remove_selected(self, *, delete_files: bool) -> None:
-        tasks = self.selected_tasks()
+    def _execute_remove_tasks(self, tasks: list[DownloadTask], *, delete_files: bool) -> None:
         if not tasks:
             return
         ids = [t.id for t in tasks]
         if self.details_drawer.current_task_id in ids:
             self.details_drawer.hide()
         self.bridge.remove_tasks(ids, delete_files=delete_files)
+
+    def _prompt_remove_tasks(
+        self,
+        explicit_tasks: list[DownloadTask] | None = None,
+        *,
+        default_delete_files: bool = False,
+    ) -> None:
+        target_tasks = explicit_tasks if explicit_tasks is not None else self.selected_tasks()
+        if not target_tasks:
+            self.statusBar().showMessage("Select one or more downloads to remove.", 3500)
+            return
+
+        dlg = RemoveDownloadDialog(
+            target_tasks,
+            default_delete_files=default_delete_files,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dlg.choice == RemoveChoice.TASK_ONLY:
+            self._execute_remove_tasks(target_tasks, delete_files=False)
+        elif dlg.choice == RemoveChoice.TASK_AND_FILES:
+            self._execute_remove_tasks(target_tasks, delete_files=True)
 
     def _on_row_clicked(self, proxy_index: object) -> None:
         src_idx = self.proxy_model.mapToSource(proxy_index)  # type: ignore[arg-type]
@@ -517,7 +647,7 @@ class MainWindow(QMainWindow):
         task = self.table_model.task_at(src_idx.row())
         if task is None:
             return
-        if task.status == DownloadStatus.COMPLETED and task.target_path.is_file():
+        if task.status == DownloadStatus.COMPLETED and task.target_path.exists():
             open_file_natively(task.target_path)
         else:
             self.details_drawer.show_task(task)
@@ -530,22 +660,25 @@ class MainWindow(QMainWindow):
         if not isinstance(task, DownloadTask):
             return
 
+        selected = self.selected_tasks()
+        target_tasks = selected if any(t.id == task.id for t in selected) else [task]
+
         menu = QMenu(self)
 
         act_resume = QAction("Resume Transfer", self)
         act_resume.setEnabled(task.status in {DownloadStatus.PAUSED, DownloadStatus.FAILED})
-        act_resume.triggered.connect(lambda: self.bridge.resume_tasks([task.id]))
+        act_resume.triggered.connect(lambda: self.bridge.resume_tasks([t.id for t in target_tasks]))
         menu.addAction(act_resume)
 
         act_pause = QAction("Pause Transfer", self)
         act_pause.setEnabled(task.status in {DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED})
-        act_pause.triggered.connect(lambda: self.bridge.pause_tasks([task.id]))
+        act_pause.triggered.connect(lambda: self.bridge.pause_tasks([t.id for t in target_tasks]))
         menu.addAction(act_pause)
 
         menu.addSeparator()
 
-        act_open = QAction("Open File", self)
-        act_open.setEnabled(task.status == DownloadStatus.COMPLETED and task.target_path.is_file())
+        act_open = QAction("Open File / Folder", self)
+        act_open.setEnabled(task.status == DownloadStatus.COMPLETED and task.target_path.exists())
         act_open.triggered.connect(lambda: open_file_natively(task.target_path))
         menu.addAction(act_open)
 
@@ -566,12 +699,16 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        act_remove = QAction("Remove from Queue", self)
-        act_remove.triggered.connect(lambda: self._remove_selected(delete_files=False))
+        act_remove = QAction("Remove Task Only (Keep File)...", self)
+        act_remove.triggered.connect(
+            lambda: self._prompt_remove_tasks(target_tasks, default_delete_files=False)
+        )
         menu.addAction(act_remove)
 
-        act_delete = QAction("Remove & Delete File from Disk", self)
-        act_delete.triggered.connect(lambda: self._remove_selected(delete_files=True))
+        act_delete = QAction("Remove Task && Delete File(s)...", self)
+        act_delete.triggered.connect(
+            lambda: self._prompt_remove_tasks(target_tasks, default_delete_files=True)
+        )
         menu.addAction(act_delete)
 
         menu.exec(self.table_view.viewport().mapToGlobal(pos))
@@ -657,6 +794,8 @@ class MainWindow(QMainWindow):
 
         if self._startup_bin_worker is not None and self._startup_bin_worker.isRunning():
             self._startup_bin_worker.wait(1000)
+        if self._startup_update_worker is not None and self._startup_update_worker.isRunning():
+            self._startup_update_worker.wait(1000)
         self.tray.hide()
         self.bridge.shutdown()
         event.accept()

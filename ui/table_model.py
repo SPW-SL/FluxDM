@@ -322,9 +322,17 @@ class FileNameItemDelegate(QStyledItemDelegate):
         top_rect = QRectF(text_x, float(option.rect.top() + 8), avail_w, 20.0)
         painter.drawText(top_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_name)
 
-        # Secondary subtitle line (Category · Engine · Domain)
-        host = urlparse(task.url).netloc or "local"
-        engine_label = "YT-DLP" if task.engine_type.value == "ytdlp" else task.engine_type.value.upper().replace("_", " ")
+        # Secondary subtitle line (Category · Engine · Domain/Swarm)
+        if task.engine_type.value == "torrent" or task.url.lower().startswith("magnet:"):
+            host = "BitTorrent Swarm"
+            engine_label = "BITTORRENT"
+        else:
+            host = urlparse(task.url).netloc or "local"
+            engine_label = (
+                "YT-DLP"
+                if task.engine_type.value == "ytdlp"
+                else task.engine_type.value.upper().replace("_", " ")
+            )
         subtitle = f"{task.category}  ·  {engine_label}  ·  {host}"
 
         sub_font = QFont(option.font)

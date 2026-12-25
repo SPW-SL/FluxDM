@@ -72,11 +72,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from PySide6.QtWidgets import QApplication
 
+    from core.version import APP_DEVELOPER, APP_NAME, __version__
     from ui.main_window import MainWindow
 
     app = QApplication(sys.argv)
-    app.setApplicationName("FluxDM")
-    app.setOrganizationName("FluxDM")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
+    app.setOrganizationName(APP_DEVELOPER)
 
     repo = DownloadRepository()
     repo.recover_interrupted_downloads()

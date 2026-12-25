@@ -14,8 +14,54 @@ from core.checksum import compute_file_hash
 from core.models import DownloadStatus, DownloadTask, MediaOptions, RouteTarget
 from core.queue_manager import QueueManager
 from core.scheduler import QueueScheduler
+from core.updater import UpdateCheckResult, check_for_updates, download_and_verify_update
 from db.repository import DownloadRepository
 from utils.binaries import BinaryManager
+
+
+class UpdateCheckWorker(QThread):
+    """Queries GitHub Releases off-thread to check for a newer FluxDM version."""
+
+    check_finished = Signal(object)  # UpdateCheckResult
+    check_failed = Signal(str)
+
+    def run(self) -> None:
+        try:
+            result = check_for_updates()
+            self.check_finished.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.check_failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Downloads and SHA-256 verifies a FluxDM release package off-thread."""
+
+    progress_changed = Signal(int, int)  # (downloaded_bytes, total_bytes)
+    status_changed = Signal(str)
+    download_ready = Signal(object)  # Path
+    download_failed = Signal(str)
+
+    def __init__(self, check_result: UpdateCheckResult, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._result = check_result
+        self._canceled = threading.Event()
+
+    def cancel(self) -> None:
+        self._canceled.set()
+
+    def run(self) -> None:
+        try:
+            pkg_path = download_and_verify_update(
+                self._result,
+                progress_callback=self.progress_changed.emit,
+                status_callback=self.status_changed.emit,
+                cancel_check=self._canceled.is_set,
+            )
+            self.download_ready.emit(pkg_path)
+        except InterruptedError:
+            self.download_failed.emit("Update canceled.")
+        except Exception as exc:  # noqa: BLE001
+            self.download_failed.emit(str(exc))
 
 
 class BinaryCheckWorker(QThread):
@@ -205,7 +251,7 @@ class EngineBridge(QObject):
             task = await self._qm.add_download(
                 url=req.url,
                 file_name=req.file_name or probe.suggested_filename,
-                route=RouteTarget.DIRECT,
+                route=probe.route if probe.route == RouteTarget.TORRENT else RouteTarget.DIRECT,
                 total_bytes=req.file_size or (probe.total_bytes or 0),
                 accept_ranges=probe.accept_ranges,
             )

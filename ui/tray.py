@@ -22,6 +22,8 @@ class TrayController(QObject):
     show_window_requested = Signal()
     resume_all_requested = Signal()
     pause_all_requested = Signal()
+    check_updates_requested = Signal()
+    about_requested = Signal()
     quit_requested = Signal()
 
     def __init__(self, parent_window: QWidget) -> None:
@@ -49,6 +51,13 @@ class TrayController(QObject):
 
             act_pause = menu.addAction("Pause All")
             act_pause.triggered.connect(self.pause_all_requested.emit)
+            menu.addSeparator()
+
+            act_updates = menu.addAction("Check for Updates...")
+            act_updates.triggered.connect(self.check_updates_requested.emit)
+
+            act_about = menu.addAction("About FluxDM")
+            act_about.triggered.connect(self.about_requested.emit)
             menu.addSeparator()
 
             act_quit = menu.addAction("Quit FluxDM")
