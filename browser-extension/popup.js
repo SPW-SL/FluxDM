@@ -5,12 +5,13 @@ const extApi = typeof browser !== "undefined" ? browser : chrome;
 const DEFAULT_EXTENSIONS = [
   "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "tgz",
   "iso", "img", "exe", "msi", "apk", "dmg", "pkg", "deb", "rpm", "appimage",
-  "pdf", "epub", "mp4", "mkv", "webm", "avi", "mov",
+  "torrent", "pdf", "epub", "mp4", "mkv", "webm", "avi", "mov",
   "mp3", "m4a", "flac", "wav", "ogg", "opus", "bin"
 ];
 
 const DEFAULT_CONFIG = {
   autoCatch: true,
+  syncMediaCookies: true,
   bridgePort: 16888,
   minSizeMb: 0,
   extensions: DEFAULT_EXTENSIONS,
@@ -48,7 +49,7 @@ function bridgeUrl(path) {
   return `http://127.0.0.1:${port}${path}`;
 }
 
-async function apiFetch(path, options = {}, timeoutMs = 2000) {
+async function apiFetch(path, options = {}, timeoutMs = 2500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -71,6 +72,50 @@ async function apiFetch(path, options = {}, timeoutMs = 2000) {
   }
 }
 
+async function collectCookiesForUrl(urlStr) {
+  if (!extApi.cookies || !extApi.cookies.getAll || !/^https?:\/\//i.test(urlStr)) {
+    return [];
+  }
+  const getCookies = (query) =>
+    new Promise((resolve) => {
+      try {
+        extApi.cookies.getAll(query, (list) => {
+          void extApi.runtime.lastError;
+          resolve(Array.isArray(list) ? list : []);
+        });
+      } catch (_e) {
+        resolve([]);
+      }
+    });
+
+  const collected = await getCookies({ url: urlStr });
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    if (host === "youtu.be" || host.endsWith("youtube.com")) {
+      const ytExtra = await getCookies({ domain: "youtube.com" });
+      collected.push(...ytExtra);
+    }
+  } catch (_e) {
+    // ignore
+  }
+
+  const dedup = new Map();
+  for (const c of collected) {
+    if (c && c.name && c.domain) {
+      dedup.set(`${c.domain}|${c.path || "/"}|${c.name}`, {
+        domain: c.domain,
+        hostOnly: Boolean(c.hostOnly),
+        path: c.path || "/",
+        secure: Boolean(c.secure),
+        expirationDate: c.expirationDate || 0,
+        name: c.name,
+        value: c.value || ""
+      });
+    }
+  }
+  return Array.from(dedup.values());
+}
+
 async function refreshDesktopStatus() {
   const badge = document.getElementById("statusBadge");
   const statusText = document.getElementById("statusText");
@@ -79,7 +124,7 @@ async function refreshDesktopStatus() {
   try {
     const info = await apiFetch("/api/v1/ping", { method: "GET" }, 1200);
     badge.className = "status-pill online";
-    statusText.textContent = `Connected v${info.version || "2.1"}`;
+    statusText.textContent = `Connected v${info.version || "2.2"}`;
     document.getElementById("activeCount").textContent = String(info.active_downloads || 0);
     document.getElementById("liveSpeed").textContent = formatSpeed(info.speed_bps || 0);
     strip.classList.remove("hidden");
@@ -94,15 +139,15 @@ function syncHostButton() {
   const btn = document.getElementById("btnToggleHost");
   if (!activeTabHost) {
     btn.disabled = true;
-    btn.textContent = "Pause on Site";
+    btn.textContent = "Pause Auto-Catch on Site";
     return;
   }
   const excluded = (currentConfig.excludedHosts || []).includes(activeTabHost);
   if (excluded) {
-    btn.textContent = "Paused on Site";
+    btn.textContent = `Paused on ${activeTabHost}`;
     btn.classList.add("active-warning");
   } else {
-    btn.textContent = "Pause on Site";
+    btn.textContent = `Pause Auto-Catch on ${activeTabHost}`;
     btn.classList.remove("active-warning");
   }
 }
@@ -155,12 +200,35 @@ document.getElementById("btnToggleHost").addEventListener("click", () => {
   syncHostButton();
 });
 
+document.getElementById("btnSyncCookies").addEventListener("click", async () => {
+  const target = activeTabUrl || "https://www.youtube.com/";
+  const cookies = await collectCookiesForUrl(target);
+  if (cookies.length === 0) {
+    showFeedback("No cookies found for this site. Open YouTube while signed in first.", true);
+    return;
+  }
+  try {
+    const res = await apiFetch(
+      "/api/v1/cookies",
+      {
+        method: "POST",
+        body: JSON.stringify({ cookies })
+      },
+      3500
+    );
+    showFeedback(`Synced ${res.synced_count || cookies.length} session cookies to FluxDM!`);
+  } catch (_err) {
+    showFeedback("FluxDM Desktop is offline on port " + currentConfig.bridgePort + ".", true);
+  }
+});
+
 document.getElementById("btnSendTab").addEventListener("click", async () => {
   if (!activeTabUrl) {
     showFeedback("Active tab does not have an HTTP/HTTPS URL.", true);
     return;
   }
   try {
+    const cookies = await collectCookiesForUrl(activeTabUrl);
     await apiFetch(
       "/api/v1/downloads",
       {
@@ -169,12 +237,17 @@ document.getElementById("btnSendTab").addEventListener("click", async () => {
           url: activeTabUrl,
           referrer: activeTabUrl,
           user_agent: navigator.userAgent,
-          interactive: true
+          interactive: true,
+          cookies
         })
       },
       3500
     );
-    showFeedback("Opened in FluxDM Desktop!");
+    showFeedback(
+      cookies.length > 0
+        ? `Opened in FluxDM (synced ${cookies.length} site cookies)!`
+        : "Opened in FluxDM Desktop!"
+    );
   } catch (_err) {
     showFeedback("FluxDM Desktop is not running on port " + currentConfig.bridgePort + ".", true);
   }
@@ -183,11 +256,12 @@ document.getElementById("btnSendTab").addEventListener("click", async () => {
 document.getElementById("btnCatchUrl").addEventListener("click", async () => {
   const input = document.getElementById("inputManualUrl");
   const url = input.value.trim();
-  if (!/^https?:\/\//i.test(url)) {
-    showFeedback("Enter a valid http:// or https:// URL.", true);
+  if (!/^(https?:\/\/|magnet:\?)/i.test(url)) {
+    showFeedback("Enter a valid http://, https://, or magnet:? link.", true);
     return;
   }
   try {
+    const cookies = /^https?:\/\//i.test(url) ? await collectCookiesForUrl(url) : [];
     await apiFetch(
       "/api/v1/downloads",
       {
@@ -196,7 +270,8 @@ document.getElementById("btnCatchUrl").addEventListener("click", async () => {
           url,
           referrer: activeTabUrl || "",
           user_agent: navigator.userAgent,
-          interactive: true
+          interactive: true,
+          cookies
         })
       },
       3500
@@ -224,7 +299,11 @@ document.getElementById("btnScanLinks").addEventListener("click", () => {
           const found = new Set();
           const nodes = document.querySelectorAll("a[href], video[src], video source[src], audio[src]");
           for (const el of nodes) {
-            const raw = el.href || el.src || "";
+            const raw = (el.href || el.src || "").trim();
+            if (/^magnet:\?xt=urn:/i.test(raw)) {
+              found.add(raw);
+              continue;
+            }
             if (!/^https?:\/\//i.test(raw)) {
               continue;
             }
@@ -261,7 +340,7 @@ function renderScannedLinks(urls) {
 
   if (urls.length === 0) {
     card.classList.add("hidden");
-    showFeedback("No matching downloadable file links found on page.", true);
+    showFeedback("No matching downloadable files or magnet links found on page.", true);
     return;
   }
 
@@ -277,10 +356,15 @@ function renderScannedLinks(urls) {
 
     const span = document.createElement("span");
     let shortName = url;
-    try {
-      shortName = decodeURIComponent(new URL(url).pathname.split("/").pop() || url);
-    } catch (_e) {
-      shortName = url;
+    if (/^magnet:\?/i.test(url)) {
+      const dnMatch = url.match(/[?&]dn=([^&]+)/i);
+      shortName = dnMatch ? `[Magnet] ${decodeURIComponent(dnMatch[1])}` : `[Magnet] ${url.slice(0, 42)}...`;
+    } else {
+      try {
+        shortName = decodeURIComponent(new URL(url).pathname.split("/").pop() || url);
+      } catch (_e) {
+        shortName = url;
+      }
     }
     span.textContent = shortName || url;
     span.title = url;

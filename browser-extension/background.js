@@ -5,12 +5,13 @@ const extApi = typeof browser !== "undefined" ? browser : chrome;
 const DEFAULT_EXTENSIONS = [
   "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "tgz",
   "iso", "img", "exe", "msi", "apk", "dmg", "pkg", "deb", "rpm", "appimage",
-  "pdf", "epub", "mp4", "mkv", "webm", "avi", "mov",
+  "torrent", "pdf", "epub", "mp4", "mkv", "webm", "avi", "mov",
   "mp3", "m4a", "flac", "wav", "ogg", "opus", "bin"
 ];
 
 const DEFAULT_CONFIG = {
   autoCatch: true,
+  syncMediaCookies: true,
   bridgePort: 16888,
   minSizeMb: 0,
   extensions: DEFAULT_EXTENSIONS,
@@ -57,6 +58,50 @@ async function pingDesktop(port) {
   } catch (_err) {
     return null;
   }
+}
+
+async function collectCookiesForUrl(urlStr) {
+  if (!extApi.cookies || !extApi.cookies.getAll || !/^https?:\/\//i.test(urlStr)) {
+    return [];
+  }
+  const getCookies = (query) =>
+    new Promise((resolve) => {
+      try {
+        extApi.cookies.getAll(query, (list) => {
+          void extApi.runtime.lastError;
+          resolve(Array.isArray(list) ? list : []);
+        });
+      } catch (_e) {
+        resolve([]);
+      }
+    });
+
+  const collected = await getCookies({ url: urlStr });
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    if (host === "youtu.be" || host.endsWith("youtube.com")) {
+      const ytExtra = await getCookies({ domain: "youtube.com" });
+      collected.push(...ytExtra);
+    }
+  } catch (_e) {
+    // Ignore URL parse error
+  }
+
+  const dedup = new Map();
+  for (const c of collected) {
+    if (c && c.name && c.domain) {
+      dedup.set(`${c.domain}|${c.path || "/"}|${c.name}`, {
+        domain: c.domain,
+        hostOnly: Boolean(c.hostOnly),
+        path: c.path || "/",
+        secure: Boolean(c.secure),
+        expirationDate: c.expirationDate || 0,
+        name: c.name,
+        value: c.value || ""
+      });
+    }
+  }
+  return Array.from(dedup.values());
 }
 
 async function sendToFluxDM(payload, port) {
@@ -156,18 +201,24 @@ function shouldInterceptDownload(item, config) {
     return false;
   }
 
+  const ext = extractExtensionFromUrlOrName(targetUrl, item.filename);
+  const mime = String(item.mime || "").toLowerCase();
+
+  // Always intercept .torrent metadata files even when minSizeMb threshold is set
+  if (ext === "torrent" || mime.startsWith("application/x-bittorrent")) {
+    return true;
+  }
+
   const minBytes = Math.max(0, Number(config.minSizeMb || 0)) * 1024 * 1024;
   if (minBytes > 0 && typeof item.fileSize === "number" && item.fileSize > 0 && item.fileSize < minBytes) {
     return false;
   }
 
   const allowedSet = new Set((config.extensions || DEFAULT_EXTENSIONS).map((e) => e.toLowerCase().replace(/^\./, "")));
-  const ext = extractExtensionFromUrlOrName(targetUrl, item.filename);
   if (ext && allowedSet.has(ext)) {
     return true;
   }
 
-  const mime = String(item.mime || "").toLowerCase();
   if (
     mime.startsWith("application/octet-stream") ||
     mime.startsWith("application/zip") ||
@@ -189,7 +240,7 @@ function setupContextMenus() {
   extApi.contextMenus.removeAll(() => {
     extApi.contextMenus.create({
       id: "fluxdm-download-link",
-      title: "Download Link with FluxDM",
+      title: "Download Link / Magnet with FluxDM",
       contexts: ["link"]
     });
     extApi.contextMenus.create({
@@ -199,7 +250,7 @@ function setupContextMenus() {
     });
     extApi.contextMenus.create({
       id: "fluxdm-send-page",
-      title: "Send Page / Video Stream to FluxDM...",
+      title: "Send Page / Video Stream to FluxDM (with Cookies)...",
       contexts: ["page"]
     });
   });
@@ -223,7 +274,7 @@ if (extApi.contextMenus && extApi.contextMenus.onClicked) {
 
     if (info.menuItemId === "fluxdm-download-link" && info.linkUrl) {
       targetUrl = info.linkUrl;
-      interactive = false;
+      interactive = /^magnet:\?/i.test(targetUrl);
     } else if (info.menuItemId === "fluxdm-download-media" && info.srcUrl) {
       targetUrl = info.srcUrl;
       interactive = false;
@@ -232,10 +283,15 @@ if (extApi.contextMenus && extApi.contextMenus.onClicked) {
       interactive = true;
     }
 
-    if (!/^https?:\/\//i.test(targetUrl)) {
-      showNotification("FluxDM", "Only standard HTTP/HTTPS links can be sent to FluxDM.");
+    if (!/^(https?:\/\/|magnet:\?)/i.test(targetUrl)) {
+      showNotification("FluxDM", "Only HTTP/HTTPS or BitTorrent magnet:? links can be sent to FluxDM.");
       return;
     }
+
+    const cookies =
+      config.syncMediaCookies && /^https?:\/\//i.test(targetUrl)
+        ? await collectCookiesForUrl(targetUrl)
+        : [];
 
     try {
       await sendToFluxDM(
@@ -243,7 +299,8 @@ if (extApi.contextMenus && extApi.contextMenus.onClicked) {
           url: targetUrl,
           referrer: (tab && tab.url) || info.pageUrl || "",
           user_agent: navigator.userAgent,
-          interactive
+          interactive,
+          cookies
         },
         config.bridgePort
       );
@@ -263,7 +320,6 @@ if (extApi.downloads && extApi.downloads.onCreated) {
     if (!downloadItem || recentlyHandledIds.has(downloadItem.id)) {
       return;
     }
-    // Only intercept fresh in-progress downloads, not historical items restored on browser startup
     if (downloadItem.state && downloadItem.state !== "in_progress") {
       return;
     }
@@ -275,7 +331,6 @@ if (extApi.downloads && extApi.downloads.onCreated) {
 
     const status = await pingDesktop(config.bridgePort);
     if (!status || status.status !== "ok") {
-      // Desktop app is not open — let browser's native download continue undisturbed
       return;
     }
 
@@ -309,7 +364,6 @@ if (extApi.downloads && extApi.downloads.onCreated) {
 
       flashBadge("↓", "#4F46E5");
     } catch (_err) {
-      // Keep native browser download running if handoff failed
       recentlyHandledIds.delete(downloadItem.id);
     }
   });

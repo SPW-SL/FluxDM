@@ -16,9 +16,10 @@ User preferences (such as the local bridge port number, auto-catch toggle, minim
 - **`downloads`**: Detects newly initiated file downloads matching your configured extension/size rules so they can be handed off to FluxDM Desktop when it is running locally.
 - **`contextMenus`**: Adds right-click menu items (*"Download Link with FluxDM"*, *"Download Media with FluxDM"*, and *"Send Page / Video Stream to FluxDM"*).
 - **`activeTab` & `scripting`**: Accessed **only** when you explicitly click *"Send Current Tab"* or *"Scan Links on Page"* inside the extension popup to locate downloadable file links on the active tab.
+- **`cookies`**: Accessed **only** when you click *"Sync Media Cookies"* or *"Send Current Tab / Media to FluxDM"* to pass your own active media-site session cookies strictly to your local FluxDM Desktop application over `127.0.0.1` (never transmitted externally).
 - **`storage`**: Saves your extension preferences locally.
 - **`notifications`**: Alerts you if FluxDM Desktop is not running when you manually send a link.
-- **`http://127.0.0.1/*`**: Connects strictly to your local FluxDM Desktop application on `127.0.0.1`.
+- **`http://127.0.0.1/*` & `https://*/*`**: Connects strictly to your local FluxDM Desktop application on `127.0.0.1` and reads site cookies on user-triggered media handoff.
 
 ## 4. Open Source Transparency
 The complete source code for both the browser extension and the desktop application is publicly auditable under the MIT License at:

@@ -47,29 +47,32 @@
       </label>
     </section>
 
-    <!-- Primary Page & Batch Actions -->
+    <!-- Primary Page, Cookie Sync & Batch Actions -->
     <section class="card actions-stack">
       <button id="btnSendTab" class="btn btn-primary">
         Send Current Tab / Media to FluxDM
       </button>
       <div class="row-gap">
-        <button id="btnScanLinks" class="btn btn-secondary flex-1">
-          Scan Links on Page
+        <button id="btnSyncCookies" class="btn btn-secondary flex-1" title="Sync this site's session cookies to FluxDM to resolve YouTube bot warnings">
+          Sync Media Cookies
         </button>
-        <button id="btnToggleHost" class="btn btn-secondary">
-          Pause on Site
+        <button id="btnScanLinks" class="btn btn-secondary flex-1">
+          Scan Page Links
         </button>
       </div>
+      <button id="btnToggleHost" class="btn btn-secondary w-full">
+        Pause Auto-Catch on Site
+      </button>
     </section>
 
-    <!-- Manual Quick URL Catcher -->
+    <!-- Manual Quick URL / Magnet Catcher -->
     <section class="card">
       <div class="url-row">
         <input
-          type="url"
+          type="text"
           id="inputManualUrl"
           class="text-input"
-          placeholder="Paste direct file or video URL..."
+          placeholder="Paste file, video, or magnet:? link..."
         />
         <button id="btnCatchUrl" class="btn btn-accent">Catch</button>
       </div>
