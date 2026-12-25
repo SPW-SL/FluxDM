@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v2.0.0)"
+        description: "Release tag to build and publish (e.g. v2.1.0)"
         required: true
-        default: "v2.0.0"
+        default: "v2.1.0"
 
 permissions:
   contents: write
@@ -177,22 +177,24 @@ jobs:
           path: dist_artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and publish GitHub Release
+      - name: Package Browser Extensions, generate SHA256SUMS.txt, and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
-            TAG_NAME="${INPUT_TAG:-v1.0.0}"
+            TAG_NAME="${INPUT_TAG:-v2.1.0}"
           fi
+
+          python3 scripts/package_extension.py --out-dir dist_artifacts --tag "${TAG_NAME}"
 
           cd dist_artifacts
           sha256sum FluxDM-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           cat > release_notes.md <<EOF
-          ## FluxDM ${TAG_NAME} — Windows 10/11 & Linux Release
+          ## FluxDM ${TAG_NAME} — Windows 10/11, Linux & Browser Extension Release
 
           ### Windows 10 / 11 (64-bit) — Ready to Install
           - **\`FluxDM-Setup-${TAG_NAME}-win64.exe\` (Recommended Windows Installer):**
@@ -201,6 +203,12 @@ jobs:
             Standalone no-install executable (bundles \`aria2c.exe\` + \`yt-dlp.exe\`; double-click and run).
           - **\`FluxDM-${TAG_NAME}-win64-portable.zip\` (Full Portable Folder Archive):**
             Extract anywhere and run \`FluxDM.exe\` with instant startup and bundled \`aria2c.exe\`, \`ffmpeg.exe\`, and \`yt-dlp.exe\`.
+
+          ### Browser Link-Catcher Extensions (Chrome, Edge, Brave, Opera & Firefox)
+          - **\`FluxDM-Browser-Extension-${TAG_NAME}-chrome-edge.zip\`:**
+            Extract and load via \`chrome://extensions\` or \`edge://extensions\` (*Developer mode* → *Load unpacked*), or upload directly to Chrome Web Store / Microsoft Edge Add-ons.
+          - **\`FluxDM-Browser-Extension-${TAG_NAME}-firefox.zip\`:**
+            Firefox Manifest V3 extension package.
 
           ### Linux (\`x86_64\` — Ubuntu, Fedora, Arch)
           - **\`FluxDM-${TAG_NAME}-linux-x86_64.AppImage\`:**

@@ -13,22 +13,30 @@ Download the latest ready-to-run installer or portable executable from [**GitHub
 
 ### Windows 10 / 11 (64-bit)
 - **Recommended Installer (`FluxDM-Setup-v*-win64.exe`):**
-  1. Download **`FluxDM-Setup-v2.0.0-win64.exe`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
+  1. Download **`FluxDM-Setup-v2.1.0-win64.exe`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
   2. Double-click to run the Setup Wizard (works **without** Administrator rights for per-user install, or system-wide as Admin).
   3. Includes **`aria2c.exe`**, **`ffmpeg.exe`**, and **`yt-dlp.exe`** pre-bundled out of the box, creates Start Menu & optional Desktop shortcuts, and registers a clean Windows Uninstaller.
 - **Zero-Install Portable Options:**
-  - **`FluxDM-v2.0.0-win64-portable.exe`** — Single standalone `.exe` (bundles `aria2c.exe` + `yt-dlp.exe`; double-click and run anywhere).
-  - **`FluxDM-v2.0.0-win64-portable.zip`** — Full portable folder archive with instant startup and bundled `aria2c.exe`, `ffmpeg.exe`, and `yt-dlp.exe`.
+  - **`FluxDM-v2.1.0-win64-portable.exe`** — Single standalone `.exe` (bundles `aria2c.exe` + `yt-dlp.exe`; double-click and run anywhere).
+  - **`FluxDM-v2.1.0-win64-portable.zip`** — Full portable folder archive with instant startup and bundled `aria2c.exe`, `ffmpeg.exe`, and `yt-dlp.exe`.
+
+### Browser Link-Catcher Extension (Chrome, Edge, Brave, Opera & Firefox)
+- **Chrome / Edge / Brave / Opera (`FluxDM-Browser-Extension-v*-chrome-edge.zip`):**
+  1. Download and extract **`FluxDM-Browser-Extension-v2.1.0-chrome-edge.zip`** from [Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
+  2. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
+  3. With FluxDM Desktop running, matching browser downloads, right-click links, and current-tab media links are handed off automatically over `127.0.0.1:16888`.
+- **Firefox (`FluxDM-Browser-Extension-v*-firefox.zip`):** Load via `about:debugging#/runtime/this-firefox` or sign on [Firefox Add-ons](https://addons.mozilla.org/developers/).
+- **Publishing to Chrome Web Store / Edge Add-ons:** See [browser-extension/STORE_SUBMISSION_GUIDE.md](browser-extension/STORE_SUBMISSION_GUIDE.md) and [browser-extension/PRIVACY_POLICY.md](browser-extension/PRIVACY_POLICY.md).
 
 ### Linux (`x86_64` — Ubuntu, Fedora, Arch)
 - **Universal AppImage (`FluxDM-v*-linux-x86_64.AppImage`):**
   ```bash
-  chmod +x FluxDM-v2.0.0-linux-x86_64.AppImage
-  ./FluxDM-v2.0.0-linux-x86_64.AppImage
+  chmod +x FluxDM-v2.1.0-linux-x86_64.AppImage
+  ./FluxDM-v2.1.0-linux-x86_64.AppImage
   ```
 - **Tarball + Desktop Menu Installer (`FluxDM-v*-linux-x86_64.tar.gz`):**
   ```bash
-  tar -xzf FluxDM-v2.0.0-linux-x86_64.tar.gz
+  tar -xzf FluxDM-v2.1.0-linux-x86_64.tar.gz
   cd FluxDM-linux-x86_64 && ./install_linux.sh
   ```
 

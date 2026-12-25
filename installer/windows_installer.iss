@@ -2,7 +2,7 @@
 ; Produces FluxDM-Setup-v<AppVersion>-win64.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define MyAppVersion "2.1.0"
 #endif
 
 #define MyAppName "FluxDM"

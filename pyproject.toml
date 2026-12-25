@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluxdm"
-version = "2.0.0"
+version = "2.1.0"
 description = "Clean, fast, cross-platform desktop download manager for Windows and Linux"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -44,4 +44,4 @@ select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "db", "ui", "utils", "build_windows"]
+known-first-party = ["core", "db", "ui", "utils", "scripts", "build_windows"]
