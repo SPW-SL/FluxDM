@@ -11,11 +11,26 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from core.models import MediaMetadata, ProbeResult, RouteTarget
+from core.torrent_utils import (
+    BencodeError,
+    TorrentMetadata,
+    is_magnet_uri,
+    is_torrent_file_path,
+    parse_magnet_uri,
+    parse_torrent_bytes,
+    parse_torrent_file,
+    resolve_local_torrent_path,
+)
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+TORRENT_CONTENT_TYPES = {
+    "application/x-bittorrent",
+    "application/bittorrent",
+}
 
 STREAM_MANIFEST_CONTENT_TYPES = {
     "application/vnd.apple.mpegurl",
@@ -185,11 +200,42 @@ class SmartURLRouter:
         *,
         override_route: RouteTarget | None = None,
     ) -> ProbeResult:
-        """Inspect a pasted URL and decide whether it routes to Direct or Media engine."""
+        """Inspect a pasted URL, magnet URI, or local .torrent file and route appropriately."""
         cleaned_url = url.strip()
+
+        # 1. BitTorrent magnet:? URI
+        if is_magnet_uri(cleaned_url):
+            t_meta = parse_magnet_uri(cleaned_url)
+            return ProbeResult(
+                url=cleaned_url,
+                final_url=cleaned_url,
+                route=RouteTarget.TORRENT,
+                suggested_filename=sanitize_filename(t_meta.name, fallback="magnet-download"),
+                content_type="application/x-magnet",
+                total_bytes=t_meta.total_bytes or None,
+                accept_ranges=True,
+                torrent_metadata=t_meta,
+            )
+
+        # 2. Local .torrent file on disk (or file:///*.torrent)
+        if is_torrent_file_path(cleaned_url):
+            local_path = resolve_local_torrent_path(cleaned_url)
+            t_meta = await asyncio.to_thread(parse_torrent_file, local_path)
+            uri_str = local_path.as_uri()
+            return ProbeResult(
+                url=uri_str,
+                final_url=uri_str,
+                route=RouteTarget.TORRENT,
+                suggested_filename=sanitize_filename(t_meta.name, fallback=local_path.stem),
+                content_type="application/x-bittorrent",
+                total_bytes=t_meta.total_bytes or None,
+                accept_ranges=True,
+                torrent_metadata=t_meta,
+            )
+
         parsed = urlparse(cleaned_url)
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"Unsupported or invalid HTTP/HTTPS URL: {cleaned_url!r}")
+            raise ValueError(f"Unsupported or invalid URL / magnet link: {cleaned_url!r}")
 
         path_ext = PurePosixPath(unquote(parsed.path)).suffix.lower()
 
@@ -200,6 +246,7 @@ class SmartURLRouter:
         accept_ranges = False
         etag: str | None = None
         last_modified: str | None = None
+        torrent_meta: TorrentMetadata | None = None
 
         async with httpx.AsyncClient(
             follow_redirects=True,
@@ -249,22 +296,40 @@ class SmartURLRouter:
                     if override_route == RouteTarget.DIRECT:
                         raise
 
-        final_ext = PurePosixPath(unquote(urlparse(final_url).path)).suffix.lower() or path_ext
-        mime = content_type.split(";", 1)[0].strip().lower()
+            final_ext = PurePosixPath(unquote(urlparse(final_url).path)).suffix.lower() or path_ext
+            mime = content_type.split(";", 1)[0].strip().lower()
+            disp_name = parse_content_disposition_filename(disposition) or ""
 
-        if override_route is not None:
-            detected_route = override_route
-        else:
-            detected_route = self._classify_route(
-                mime=mime,
-                disposition=disposition,
-                ext=final_ext,
-            )
+            if override_route is not None:
+                detected_route = override_route
+            elif (
+                final_ext == ".torrent"
+                or mime in TORRENT_CONTENT_TYPES
+                or disp_name.lower().endswith(".torrent")
+            ):
+                detected_route = RouteTarget.TORRENT
+            else:
+                detected_route = self._classify_route(
+                    mime=mime,
+                    disposition=disposition,
+                    ext=final_ext,
+                )
+
+            if detected_route == RouteTarget.TORRENT and (total_bytes is None or total_bytes <= 8 * 1024 * 1024):
+                try:
+                    t_resp = await client.get(final_url)
+                    if t_resp.status_code < 400 and t_resp.content:
+                        torrent_meta = parse_torrent_bytes(t_resp.content)
+                        total_bytes = torrent_meta.total_bytes or total_bytes
+                except (httpx.HTTPError, BencodeError):
+                    pass
 
         suggested_filename = (
             parse_content_disposition_filename(disposition)
             or guess_filename_from_url(final_url, content_type)
         )
+        if torrent_meta and torrent_meta.name:
+            suggested_filename = sanitize_filename(torrent_meta.name, fallback=suggested_filename)
 
         media_meta: MediaMetadata | None = None
         if detected_route == RouteTarget.MEDIA and self._media_inspector is not None:
@@ -287,10 +352,14 @@ class SmartURLRouter:
             etag=etag,
             last_modified=last_modified,
             media_metadata=media_meta,
+            torrent_metadata=torrent_meta,
         )
 
     @staticmethod
     def _classify_route(*, mime: str, disposition: str | None, ext: str) -> RouteTarget:
+        if ext == ".torrent" or mime in TORRENT_CONTENT_TYPES:
+            return RouteTarget.TORRENT
+
         if ext in MANIFEST_EXTENSIONS or mime in STREAM_MANIFEST_CONTENT_TYPES:
             return RouteTarget.MEDIA
 

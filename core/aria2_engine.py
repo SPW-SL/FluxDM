@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import os
 import secrets
+import shutil
 import socket
 import subprocess
 from dataclasses import dataclass, field
@@ -12,7 +15,13 @@ from typing import Any
 
 import httpx
 
-from core.models import DownloadStatus, DownloadTask, SegmentInfo
+from core.models import DownloadStatus, DownloadTask, EngineType, SegmentInfo
+from core.router import sanitize_filename
+from core.torrent_utils import (
+    is_magnet_uri,
+    is_torrent_file_path,
+    resolve_local_torrent_path,
+)
 from utils.binaries import BinaryManager
 from utils.subprocesses import build_subprocess_kwargs
 
@@ -23,7 +32,7 @@ class Aria2RpcError(RuntimeError):
 
 @dataclass(slots=True)
 class DirectTransferSnapshot:
-    """Normalized live status snapshot returned by either aria2c or HttpRangeEngine."""
+    """Normalized live status snapshot returned by aria2c (HTTP/BitTorrent) or HttpRangeEngine."""
 
     task_id: str
     status: DownloadStatus
@@ -35,6 +44,8 @@ class DirectTransferSnapshot:
     segments: list[SegmentInfo] = field(default_factory=list)
     aria2_gid: str | None = None
     error_message: str | None = None
+    resolved_name: str | None = None
+    seeders: int = 0
 
 
 def _pick_free_local_port() -> int:
@@ -158,6 +169,12 @@ class Aria2RpcEngine:
                 "--file-allocation=none",
                 "--min-split-size=1M",
                 "--max-concurrent-downloads=16",
+                "--enable-dht=true",
+                "--bt-enable-lpd=true",
+                "--enable-peer-exchange=true",
+                "--follow-torrent=true",
+                "--seed-time=0",
+                f"--stop-with-process={os.getpid()}",
                 "--quiet=true",
             ]
             popen_kwargs = build_subprocess_kwargs(new_process_group=True)
@@ -233,16 +250,41 @@ class Aria2RpcEngine:
             "method": method,
             "params": rpc_params,
         }
-        resp = await self._client.post(self._rpc_url, json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-        if "error" in body:
-            err = body["error"]
+        try:
+            resp = await self._client.post(self._rpc_url, json=payload)
+        except httpx.HTTPError as exc:
+            raise Aria2RpcError(f"{method} transport error: {exc}") from exc
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+
+        if isinstance(body, dict) and "error" in body:
+            err = body["error"] if isinstance(body["error"], dict) else {}
             raise Aria2RpcError(f"{method} failed ({err.get('code')}): {err.get('message')}")
+
+        if resp.status_code >= 400:
+            raise Aria2RpcError(f"{method} HTTP {resp.status_code}: {resp.text[:200]}")
+
+        if not isinstance(body, dict):
+            raise Aria2RpcError(f"{method} returned invalid JSON-RPC payload")
         return body.get("result")
 
+    @staticmethod
+    def _is_torrent_task(task: DownloadTask) -> bool:
+        target = task.final_url or task.url
+        return (
+            task.engine_type == EngineType.TORRENT
+            or is_magnet_uri(target)
+            or is_magnet_uri(task.url)
+            or is_torrent_file_path(target)
+            or is_torrent_file_path(task.url)
+            or target.lower().split("?", 1)[0].endswith(".torrent")
+        )
+
     async def start_download(self, task: DownloadTask) -> str:
-        """Add or resume a download task in aria2c and return its GID."""
+        """Add or resume a direct HTTP or BitTorrent/Magnet download task in aria2c."""
         await self.start()
         task.save_dir.mkdir(parents=True, exist_ok=True)
 
@@ -259,20 +301,47 @@ class Aria2RpcEngine:
                 pass
 
         connections = max(1, min(16, int(task.connections)))
-        options: dict[str, str] = {
-            "dir": str(task.save_dir),
-            "out": task.file_name,
-            "split": str(connections),
-            "max-connection-per-server": str(connections),
-            "min-split-size": "1M",
-            "continue": "true",
-            "allow-overwrite": "true",
-            "auto-file-renaming": "false",
-        }
-        if task.speed_limit_kbps > 0:
-            options["max-download-limit"] = f"{int(task.speed_limit_kbps)}K"
+        if self._is_torrent_task(task):
+            bt_options: dict[str, str] = {
+                "dir": str(task.save_dir),
+                "seed-time": "0",
+                "bt-max-peers": str(max(24, connections * 4)),
+                "continue": "true",
+                "allow-overwrite": "true",
+                "auto-file-renaming": "false",
+                "follow-torrent": "true",
+            }
+            if task.speed_limit_kbps > 0:
+                bt_options["max-download-limit"] = f"{int(task.speed_limit_kbps)}K"
 
-        gid = str(await self._rpc("aria2.addUri", [[task.final_url or task.url], options]))
+            target_uri = task.final_url or task.url
+            local_source = (
+                target_uri
+                if is_torrent_file_path(target_uri)
+                else (task.url if is_torrent_file_path(task.url) else None)
+            )
+            if local_source is not None:
+                torrent_path = resolve_local_torrent_path(local_source)
+                torrent_b64 = base64.b64encode(torrent_path.read_bytes()).decode("ascii")
+                gid = str(await self._rpc("aria2.addTorrent", [torrent_b64, [], bt_options]))
+            else:
+                gid = str(await self._rpc("aria2.addUri", [[target_uri], bt_options]))
+        else:
+            options: dict[str, str] = {
+                "dir": str(task.save_dir),
+                "out": task.file_name,
+                "split": str(connections),
+                "max-connection-per-server": str(connections),
+                "min-split-size": "1M",
+                "continue": "true",
+                "allow-overwrite": "true",
+                "auto-file-renaming": "false",
+            }
+            if task.speed_limit_kbps > 0:
+                options["max-download-limit"] = f"{int(task.speed_limit_kbps)}K"
+
+            gid = str(await self._rpc("aria2.addUri", [[task.final_url or task.url], options]))
+
         self._task_id_to_gid[task.id] = gid
         self._gid_to_task_id[gid] = task.id
         task.aria2_gid = gid
@@ -308,7 +377,10 @@ class Aria2RpcEngine:
             control_file = Path(f"{task.target_path}.aria2")
             control_file.unlink(missing_ok=True)
             if task.status != DownloadStatus.COMPLETED:
-                task.target_path.unlink(missing_ok=True)
+                if task.target_path.is_dir():
+                    shutil.rmtree(task.target_path, ignore_errors=True)
+                else:
+                    task.target_path.unlink(missing_ok=True)
 
     async def set_global_speed_limit(self, kbps: int) -> None:
         if not self.is_running:
@@ -327,7 +399,7 @@ class Aria2RpcEngine:
             pass
 
     async def get_snapshot(self, task: DownloadTask) -> DirectTransferSnapshot:
-        """Query live transfer metrics and visual segment bars for a download task."""
+        """Query live transfer metrics, followedBy torrent GIDs, and visual segment bars."""
         gid = self._task_id_to_gid.get(task.id) or task.aria2_gid
         if not gid or not self.is_running:
             return DirectTransferSnapshot(
@@ -342,31 +414,52 @@ class Aria2RpcEngine:
                 aria2_gid=gid,
             )
 
-        info = await self._rpc(
-            "aria2.tellStatus",
-            [
-                gid,
-                [
-                    "gid",
-                    "status",
-                    "totalLength",
-                    "completedLength",
-                    "downloadSpeed",
-                    "connections",
-                    "bitfield",
-                    "errorCode",
-                    "errorMessage",
-                ],
-            ],
-        )
+        fields = [
+            "gid",
+            "status",
+            "totalLength",
+            "completedLength",
+            "downloadSpeed",
+            "connections",
+            "numSeeders",
+            "seeder",
+            "bitfield",
+            "followedBy",
+            "bittorrent",
+            "files",
+            "errorCode",
+            "errorMessage",
+        ]
+        info = await self._rpc("aria2.tellStatus", [gid, fields])
+
+        # Automatically follow magnet metadata -> real torrent download GID
+        followed = info.get("followedBy")
+        if isinstance(followed, list) and followed:
+            next_gid = str(followed[0]).strip()
+            if next_gid and next_gid != gid:
+                self._gid_to_task_id.pop(gid, None)
+                self._task_id_to_gid[task.id] = next_gid
+                self._gid_to_task_id[next_gid] = task.id
+                task.aria2_gid = next_gid
+                gid = next_gid
+                info = await self._rpc("aria2.tellStatus", [gid, fields])
 
         aria_status = str(info.get("status", "waiting"))
         total_bytes = int(info.get("totalLength", 0)) or task.total_bytes
         completed_bytes = int(info.get("completedLength", 0))
         speed_bps = float(info.get("downloadSpeed", 0))
         conns = int(info.get("connections", 0))
+        seeders = int(info.get("numSeeders", 0) or 0)
+        is_seeder = str(info.get("seeder", "")).lower() == "true"
         bitfield = str(info.get("bitfield", ""))
         error_msg = info.get("errorMessage") or None
+
+        resolved_name: str | None = None
+        bt_info = info.get("bittorrent")
+        if isinstance(bt_info, dict):
+            bt_inner = bt_info.get("info")
+            if isinstance(bt_inner, dict) and bt_inner.get("name"):
+                resolved_name = sanitize_filename(str(bt_inner["name"]))
 
         status_map = {
             "active": DownloadStatus.DOWNLOADING,
@@ -377,6 +470,13 @@ class Aria2RpcEngine:
             "removed": DownloadStatus.CANCELED,
         }
         mapped_status = status_map.get(aria_status, DownloadStatus.DOWNLOADING)
+
+        if is_seeder and total_bytes > 0 and completed_bytes >= total_bytes:
+            mapped_status = DownloadStatus.COMPLETED
+            try:
+                await self._rpc("aria2.forceRemove", [gid])
+            except Aria2RpcError:
+                pass
 
         if mapped_status == DownloadStatus.COMPLETED and total_bytes == 0 and task.target_path.is_file():
             total_bytes = task.target_path.stat().st_size
@@ -404,4 +504,6 @@ class Aria2RpcEngine:
             segments=segments,
             aria2_gid=gid,
             error_message=error_msg if mapped_status == DownloadStatus.FAILED else None,
+            resolved_name=resolved_name,
+            seeders=seeders,
         )

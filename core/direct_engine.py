@@ -45,6 +45,12 @@ class DirectDownloadController:
         await self._http_range.shutdown()
 
     def _select_backend(self, task: DownloadTask) -> Aria2RpcEngine | HttpRangeEngine:
+        if task.engine_type == EngineType.TORRENT:
+            if not self.aria2_available:
+                raise Aria2RpcError(
+                    "BitTorrent / Magnet downloads require aria2c. Verify aria2c in Settings → Engines."
+                )
+            return self._aria2
         if task.engine_type == EngineType.HTTP_RANGE or not self.aria2_available:
             task.engine_type = EngineType.HTTP_RANGE
             return self._http_range
@@ -57,13 +63,15 @@ class DirectDownloadController:
             try:
                 return await self._aria2.start_download(task)
             except Aria2RpcError:
+                if task.engine_type == EngineType.TORRENT:
+                    raise
                 self._force_fallback = True
                 task.engine_type = EngineType.HTTP_RANGE
                 return await self._http_range.start_download(task)
         return await self._http_range.start_download(task)
 
     async def pause_download(self, task: DownloadTask) -> None:
-        if task.engine_type == EngineType.ARIA2 and not self._force_fallback:
+        if task.engine_type in {EngineType.ARIA2, EngineType.TORRENT} and not self._force_fallback:
             await self._aria2.pause_download(task)
         else:
             await self._http_range.pause_download(task)
@@ -72,7 +80,7 @@ class DirectDownloadController:
         return await self.start_download(task)
 
     async def cancel_download(self, task: DownloadTask, *, delete_partial: bool = True) -> None:
-        if task.engine_type == EngineType.ARIA2:
+        if task.engine_type in {EngineType.ARIA2, EngineType.TORRENT}:
             await self._aria2.cancel_download(task, delete_partial=delete_partial)
         else:
             await self._http_range.cancel_download(task, delete_partial=delete_partial)
@@ -83,12 +91,12 @@ class DirectDownloadController:
 
     async def set_task_speed_limit(self, task: DownloadTask, kbps: int) -> None:
         task.speed_limit_kbps = kbps
-        if task.engine_type == EngineType.ARIA2:
+        if task.engine_type in {EngineType.ARIA2, EngineType.TORRENT}:
             await self._aria2.set_task_speed_limit(task, kbps)
         else:
             await self._http_range.set_task_speed_limit(task, kbps)
 
     async def get_snapshot(self, task: DownloadTask) -> DirectTransferSnapshot:
-        if task.engine_type == EngineType.ARIA2 and not self._force_fallback:
+        if task.engine_type in {EngineType.ARIA2, EngineType.TORRENT} and not self._force_fallback:
             return await self._aria2.get_snapshot(task)
         return await self._http_range.get_snapshot(task)

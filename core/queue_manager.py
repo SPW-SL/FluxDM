@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import uuid
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -20,10 +22,35 @@ from core.models import (
     SegmentInfo,
 )
 from core.router import SmartURLRouter, guess_filename_from_url, sanitize_filename
+from core.torrent_utils import is_magnet_uri, is_torrent_file_path, resolve_local_torrent_path
 from core.ytdlp_engine import YtDlpEngine
 from db.repository import DownloadRepository
 from utils.binaries import BinaryManager
-from utils.paths import get_default_downloads_dir
+from utils.paths import get_data_dir, get_default_downloads_dir
+
+
+def _deduplicate_filename(directory: Path, file_name: str, reserved_paths: set[Path]) -> str:
+    """Return a non-colliding filename (e.g. 'file (1).zip') if target already exists."""
+    candidate = directory / file_name
+    if not candidate.exists() and candidate not in reserved_paths:
+        return file_name
+
+    lower = file_name.lower()
+    if lower.endswith(".tar.gz"):
+        stem, suffix = file_name[:-7], file_name[-7:]
+    elif lower.endswith(".tar.xz"):
+        stem, suffix = file_name[:-7], file_name[-7:]
+    else:
+        p = Path(file_name)
+        stem = p.stem or "download"
+        suffix = p.suffix
+
+    for counter in range(1, 1000):
+        alt_name = f"{stem} ({counter}){suffix}"
+        alt_path = directory / alt_name
+        if not alt_path.exists() and alt_path not in reserved_paths:
+            return alt_name
+    return file_name
 
 
 def _clone_task(task: DownloadTask) -> DownloadTask:
@@ -86,15 +113,16 @@ class QueueManager:
             repository=repository,
             binary_manager=self._binary_manager,
         )
+        self._settings: AppSettings = self._repo.get_settings()
         self._ytdlp = ytdlp_engine or YtDlpEngine(
             repository=repository,
             binary_manager=self._binary_manager,
+            settings_provider=lambda: self._settings,
         )
         self._router = router or SmartURLRouter(
             media_inspector=self._ytdlp.extract_metadata_async
         )
         self._categorizer = Categorizer(self._repo.get_categories())
-        self._settings: AppSettings = self._repo.get_settings()
 
         self._tasks: dict[str, DownloadTask] = {}
         self._task_order: list[str] = []
@@ -200,10 +228,27 @@ class QueueManager:
         explicit_category: str | None = None,
         start_immediately: bool = True,
     ) -> DownloadTask:
-        """Create, categorize, persist, and queue a new download task."""
+        """Create, categorize, persist, and queue a new HTTP, Media, or BitTorrent task."""
+        cleaned_url = url.strip()
+        task_id = str(uuid.uuid4())
+
+        if is_magnet_uri(cleaned_url) or is_torrent_file_path(cleaned_url):
+            route = RouteTarget.TORRENT
+
+        # Persist local .torrent file inside app data so pause/resume survives source deletion
+        effective_url = cleaned_url
+        if is_torrent_file_path(cleaned_url):
+            src_torrent = resolve_local_torrent_path(cleaned_url)
+            torrents_dir = get_data_dir(ensure_exists=True) / "torrents"
+            torrents_dir.mkdir(parents=True, exist_ok=True)
+            managed_copy = torrents_dir / f"{task_id}.torrent"
+            if src_torrent != managed_copy:
+                shutil.copy2(src_torrent, managed_copy)
+            effective_url = managed_copy.as_uri()
+
         resolved_name = sanitize_filename(
-            file_name or guess_filename_from_url(url),
-            fallback="download.bin",
+            file_name or guess_filename_from_url(cleaned_url),
+            fallback="torrent-download" if route == RouteTarget.TORRENT else "download.bin",
         )
         if route == RouteTarget.MEDIA and media_options is not None:
             ext = (
@@ -233,29 +278,35 @@ class QueueManager:
                 explicit_category=explicit_category,
             )
 
-        engine_type = (
-            EngineType.YTDLP
-            if route == RouteTarget.MEDIA
-            else self._direct.preferred_engine_type()
-        )
+        if route == RouteTarget.TORRENT:
+            engine_type = EngineType.TORRENT
+        elif route == RouteTarget.MEDIA:
+            engine_type = EngineType.YTDLP
+        else:
+            engine_type = self._direct.preferred_engine_type()
+
         conns = connections if connections is not None else self._settings.default_connections
 
-        task = DownloadTask(
-            url=url.strip(),
-            final_url=url.strip(),
-            file_name=resolved_name,
-            save_dir=final_dir,
-            category=category,
-            engine_type=engine_type,
-            status=DownloadStatus.QUEUED if start_immediately else DownloadStatus.PAUSED,
-            total_bytes=max(0, int(total_bytes)),
-            connections=conns,
-            speed_limit_kbps=max(0, int(speed_limit_kbps)),
-            accept_ranges=accept_ranges,
-            media_options=media_options,
-        )
-
         async with self._lock:
+            if route != RouteTarget.TORRENT:
+                reserved = {t.target_path for t in self._tasks.values()}
+                resolved_name = _deduplicate_filename(final_dir, resolved_name, reserved)
+
+            task = DownloadTask(
+                id=task_id,
+                url=effective_url,
+                final_url=effective_url,
+                file_name=resolved_name,
+                save_dir=final_dir,
+                category=category,
+                engine_type=engine_type,
+                status=DownloadStatus.QUEUED if start_immediately else DownloadStatus.PAUSED,
+                total_bytes=max(0, int(total_bytes)),
+                connections=conns,
+                speed_limit_kbps=max(0, int(speed_limit_kbps)),
+                accept_ranges=accept_ranges,
+                media_options=media_options,
+            )
             self._repo.upsert_download(task)
             self._tasks[task.id] = task
             self._task_order.insert(0, task.id)
@@ -272,8 +323,12 @@ class QueueManager:
         save_dir: Path | None = None,
         connections: int | None = None,
     ) -> list[DownloadTask]:
-        """Probe and enqueue a batch of URLs concurrently."""
-        cleaned = [u.strip() for u in urls if u.strip().startswith(("http://", "https://"))]
+        """Probe and enqueue a batch of HTTP/HTTPS or magnet:? URLs concurrently."""
+        cleaned = [
+            u.strip()
+            for u in urls
+            if u.strip().startswith(("http://", "https://")) or is_magnet_uri(u)
+        ]
         created: list[DownloadTask] = []
         sem = asyncio.Semaphore(4)
 
@@ -298,10 +353,13 @@ class QueueManager:
                     media_options=MediaOptions() if probe.route == RouteTarget.MEDIA else None,
                 )
             else:
+                fallback_route = (
+                    RouteTarget.TORRENT if is_magnet_uri(raw_url) else RouteTarget.DIRECT
+                )
                 t = await self.add_download(
                     url=raw_url,
                     save_dir=save_dir,
-                    route=RouteTarget.DIRECT,
+                    route=fallback_route,
                     connections=connections,
                 )
             created.append(t)
@@ -379,7 +437,12 @@ class QueueManager:
                 else:
                     await self._direct.cancel_download(task, delete_partial=True)
                 if delete_file:
-                    task.target_path.unlink(missing_ok=True)
+                    if task.target_path.is_dir():
+                        shutil.rmtree(task.target_path, ignore_errors=True)
+                    else:
+                        task.target_path.unlink(missing_ok=True)
+                managed_torrent = get_data_dir(ensure_exists=False) / "torrents" / f"{task_id}.torrent"
+                managed_torrent.unlink(missing_ok=True)
                 self._repo.delete_download(task_id)
 
         self._emit_tasks_updated()
@@ -504,6 +567,10 @@ class QueueManager:
                     task.segments = snap.segments
                 if snap.aria2_gid:
                     task.aria2_gid = snap.aria2_gid
+                if snap.resolved_name and task.engine_type == EngineType.TORRENT:
+                    if snap.resolved_name != task.file_name:
+                        task.file_name = snap.resolved_name
+                        self._repo.upsert_download(task)
                 if snap.error_message:
                     task.error_message = snap.error_message
 

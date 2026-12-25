@@ -28,11 +28,13 @@ class EngineType(StrEnum):
     ARIA2 = "aria2"
     HTTP_RANGE = "http_range"
     YTDLP = "ytdlp"
+    TORRENT = "torrent"
 
 
 class RouteTarget(StrEnum):
     DIRECT = "direct"
     MEDIA = "media"
+    TORRENT = "torrent"
 
 
 class PostQueueAction(StrEnum):
@@ -148,6 +150,7 @@ class ProbeResult:
     etag: str | None = None
     last_modified: str | None = None
     media_metadata: MediaMetadata | None = None
+    torrent_metadata: Any | None = None
 
 
 @dataclass(slots=True)
@@ -230,6 +233,9 @@ class AppSettings:
     post_queue_action: str = PostQueueAction.NONE.value
     browser_integration_enabled: bool = True
     browser_bridge_port: int = 16888
+    cookie_source: str = "auto"  # none | auto | file | browser
+    cookie_browser: str = "firefox"  # firefox | edge | chrome | brave | chromium
+    cookie_file_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -243,4 +249,8 @@ class AppSettings:
         instance.default_connections = max(1, min(16, int(instance.default_connections)))
         instance.global_speed_limit_kbps = max(0, int(instance.global_speed_limit_kbps))
         instance.browser_bridge_port = max(1024, min(65535, int(instance.browser_bridge_port)))
+        if instance.cookie_source not in {"none", "auto", "file", "browser"}:
+            instance.cookie_source = "auto"
+        if instance.cookie_browser not in {"firefox", "edge", "chrome", "brave", "chromium"}:
+            instance.cookie_browser = "firefox"
         return instance
