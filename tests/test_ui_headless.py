@@ -189,3 +189,71 @@ def test_checksum_dialog_offthread_verification(qtbot: object, tmp_path: Path) -
     dlg.edit_expected.setText("0000deadbeef")
     assert "MISMATCH" in dlg.lbl_verdict.text()
     dlg.reject()
+
+
+def test_about_update_remove_and_settings_cookies_dialogs(
+    qtbot: object,
+    repository: DownloadRepository,
+    tmp_path: Path,
+) -> None:
+    from core.updater import ReleaseAsset, UpdateCheckResult
+    from core.version import APP_DEVELOPER, __version__
+    from ui.dialogs.about_dialog import AboutDialog
+    from ui.dialogs.remove_dialog import RemoveChoice, RemoveDownloadDialog
+    from ui.dialogs.settings_dialog import SettingsDialog
+    from ui.dialogs.update_dialog import UpdateDialog
+    from utils.binaries import BinaryManager
+
+    # 1. AboutDialog renders version and developer info and triggers update check signal
+    about = AboutDialog(bridge_port=16888)
+    qtbot.addWidget(about)  # type: ignore[attr-defined]
+    assert __version__ in about._sys_info_text
+    assert APP_DEVELOPER in about._sys_info_text
+    updates_triggered: list[bool] = []
+    about.check_updates_requested.connect(lambda: updates_triggered.append(True))
+    about.btn_check_updates.click()
+    assert updates_triggered == [True]
+
+    # 2. UpdateDialog displays update available state with pre-fetched result
+    sample_res = UpdateCheckResult(
+        current_version=__version__,
+        latest_version="9.9.0",
+        tag_name="v9.9.0",
+        update_available=True,
+        html_url="https://github.com/SPW-SL/FluxDM/releases/tag/v9.9.0",
+        release_notes="### New Features\n- Faster downloads",
+        matched_asset=ReleaseAsset("FluxDM-Setup-v9.9.0-win64.exe", "https://example.com/s.exe", 42_000_000),
+        install_mode="win_installer",
+    )
+    upd = UpdateDialog(initial_result=sample_res)
+    qtbot.addWidget(upd)  # type: ignore[attr-defined]
+    assert upd.btn_install.isEnabled() is True
+    assert "9.9.0" in upd.lbl_headline.text()
+
+    # 3. RemoveDownloadDialog distinguishes Task Only vs Task & File(s)
+    sample_task = DownloadTask(
+        url="https://example.com/test.iso",
+        file_name="test.iso",
+        save_dir=tmp_path,
+        status=DownloadStatus.COMPLETED,
+    )
+    rem_only = RemoveDownloadDialog([sample_task])
+    qtbot.addWidget(rem_only)  # type: ignore[attr-defined]
+    rem_only.btn_task_only.click()
+    assert rem_only.choice == RemoveChoice.TASK_ONLY
+
+    rem_both = RemoveDownloadDialog([sample_task], default_delete_files=True)
+    qtbot.addWidget(rem_both)  # type: ignore[attr-defined]
+    rem_both.btn_task_and_files.click()
+    assert rem_both.choice == RemoveChoice.TASK_AND_FILES
+
+    # 4. SettingsDialog opens directly on 'cookies' tab and QSS control icons are materialized
+    settings_dlg = SettingsDialog(repository, BinaryManager(), initial_tab="cookies")
+    qtbot.addWidget(settings_dlg)  # type: ignore[attr-defined]
+    assert settings_dlg.tabs.tabText(settings_dlg.tabs.currentIndex()) == "Media && Cookies"
+
+    tm = ThemeManager()
+    dark_css = tm.load_stylesheet("dark")
+    assert "{{QSS_ICONS}}" not in dark_css
+    assert "chevron_down_dark.png" in dark_css
+    settings_dlg.reject()

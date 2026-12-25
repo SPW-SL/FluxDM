@@ -86,27 +86,48 @@ async def test_browser_bridge_csrf_protection_and_extension_handoff() -> None:
             assert caught_requests[0].file_name == "installer-x64.exe"
             assert caught_requests[0].file_size == 52428800
 
-            # 5. Batch links handoff from Firefox moz-extension:// origin
+            # 5. Batch links (including magnet:?) handoff from Firefox moz-extension:// origin
             batch_resp = await client.post(
                 f"{base_url}/api/v1/batch",
                 headers={"Origin": "moz-extension://12345678-90ab-cdef"},
                 json={
                     "urls": [
                         "https://mirror.example.org/part1.zip",
-                        "https://mirror.example.org/part2.zip",
+                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Arch",
                     ]
                 },
             )
             assert batch_resp.status_code == 202
             assert batch_resp.json()["queued_count"] == 2
             assert len(caught_batches) == 1
+
+            # 6. Cookie sync endpoint from extension popup
+            cookie_resp = await client.post(
+                f"{base_url}/api/v1/cookies",
+                headers={"Origin": "chrome-extension://abcdefghijklmnopabcdef"},
+                json={
+                    "cookies": [
+                        {
+                            "domain": ".youtube.com",
+                            "hostOnly": False,
+                            "path": "/",
+                            "secure": True,
+                            "expirationDate": 2_000_000_000,
+                            "name": "SAPISID",
+                            "value": "test_val",
+                        }
+                    ]
+                },
+            )
+            assert cookie_resp.status_code == 200
+            assert cookie_resp.json()["synced_count"] == 1
     finally:
         await server.stop()
         assert server.is_running is False
 
 
 def test_extension_packager_produces_valid_chrome_and_firefox_zips(tmp_path: Path) -> None:
-    chrome_zip, firefox_zip = build_extension_archives(tmp_path, tag_name="v2.1.0")
+    chrome_zip, firefox_zip = build_extension_archives(tmp_path, tag_name="v2.2.0")
     assert chrome_zip.is_file()
     assert firefox_zip.is_file()
 
@@ -118,8 +139,9 @@ def test_extension_packager_produces_valid_chrome_and_firefox_zips(tmp_path: Pat
         assert "icons/icon128.png" in names
         c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
         assert c_manifest["manifest_version"] == 3
-        assert c_manifest["version"] == "2.1.0"
-        assert c_manifest["host_permissions"] == ["http://127.0.0.1/*"]
+        assert c_manifest["version"] == "2.2.0"
+        assert "cookies" in c_manifest["permissions"]
+        assert "http://127.0.0.1/*" in c_manifest["host_permissions"]
         assert "service_worker" in c_manifest["background"]
 
     with zipfile.ZipFile(firefox_zip, "r") as fz:
