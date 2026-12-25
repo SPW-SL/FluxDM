@@ -9,6 +9,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QThread, Signal
 
+from core.browser_bridge import BrowserBridgeServer, CaughtDownloadRequest
 from core.checksum import compute_file_hash
 from core.models import DownloadStatus, DownloadTask, MediaOptions, RouteTarget
 from core.queue_manager import QueueManager
@@ -88,13 +89,15 @@ class ChecksumWorker(QThread):
 
 
 class EngineBridge(QObject):
-    """Hosts an isolated asyncio event-loop thread driving QueueManager via Qt Signals."""
+    """Hosts an isolated asyncio event-loop thread driving QueueManager & BrowserBridgeServer."""
 
     tasks_updated = Signal(object)  # list[DownloadTask]
     aggregate_speed_changed = Signal(float, int)  # (total_speed_bps, active_count)
     probe_finished = Signal(str, object, str)  # (request_id, ProbeResult | None, error_msg)
     task_completed = Signal(object)  # DownloadTask
     queue_finished = Signal()
+    browser_url_caught = Signal(str)  # Interactive URL sent by browser extension
+    browser_download_queued = Signal(str)  # Direct filename auto-queued by browser extension
     engine_error = Signal(str)
 
     def __init__(
@@ -102,11 +105,13 @@ class EngineBridge(QObject):
         repository: DownloadRepository,
         *,
         binary_manager: BinaryManager | None = None,
+        enable_browser_server: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._repo = repository
         self._binary_manager = binary_manager or BinaryManager()
+        self._enable_browser_server = enable_browser_server
         self._qm = QueueManager(repository=repository, binary_manager=self._binary_manager)
         self._scheduler = QueueScheduler(lambda: self._qm.settings)
         self._qm.schedule_gate = self._scheduler.is_transfer_allowed
@@ -114,6 +119,13 @@ class EngineBridge(QObject):
         self._qm.on_tasks_updated = self._handle_tasks_updated
         self._qm.on_task_completed = lambda task: self.task_completed.emit(task)
         self._qm.on_queue_finished = lambda: self.queue_finished.emit()
+
+        self._browser_server = BrowserBridgeServer(
+            on_download_caught=self._handle_browser_download,
+            on_batch_caught=self._handle_browser_batch,
+            status_provider=self._provide_bridge_status,
+            port=self._qm.settings.browser_bridge_port,
+        )
 
         self._loop = asyncio.new_event_loop()
         self._ready = threading.Event()
@@ -128,6 +140,10 @@ class EngineBridge(QObject):
     def binary_manager(self) -> BinaryManager:
         return self._binary_manager
 
+    @property
+    def browser_bridge_port(self) -> int:
+        return self._browser_server.port
+
     def start(self) -> None:
         if not self._thread.is_alive():
             self._thread.start()
@@ -138,7 +154,7 @@ class EngineBridge(QObject):
             return
         self._closed = True
         if self._loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(self._qm.shutdown(), self._loop)
+            fut = asyncio.run_coroutine_threadsafe(self._async_shutdown(), self._loop)
             try:
                 fut.result(timeout=6.0)
             except Exception:  # noqa: BLE001
@@ -147,9 +163,75 @@ class EngineBridge(QObject):
         if self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
+    async def _async_start(self) -> None:
+        await self._qm.start()
+        await self._sync_browser_server()
+
+    async def _async_shutdown(self) -> None:
+        await self._browser_server.stop()
+        await self._qm.shutdown()
+
+    async def _sync_browser_server(self) -> None:
+        if not self._enable_browser_server or not self._qm.settings.browser_integration_enabled:
+            await self._browser_server.stop()
+            return
+        try:
+            await self._browser_server.start(self._qm.settings.browser_bridge_port)
+        except OSError:
+            # Port already bound by another running FluxDM instance; continue cleanly
+            pass
+
+    def _provide_bridge_status(self) -> dict[str, Any]:
+        tasks = self._qm.snapshot_tasks()
+        active = [t for t in tasks if t.status == DownloadStatus.DOWNLOADING]
+        return {
+            "active_downloads": len(active),
+            "total_tasks": len(tasks),
+            "speed_bps": sum(t.speed_bps for t in active),
+        }
+
+    async def _handle_browser_download(self, req: CaughtDownloadRequest) -> dict[str, Any]:
+        if req.interactive:
+            self.browser_url_caught.emit(req.url)
+            return {"accepted": True, "mode": "interactive_dialog", "url": req.url}
+
+        # Probe URL to check if it's a web video page vs direct downloadable file
+        try:
+            probe = await self._qm.inspect_url(req.url)
+            if probe.route == RouteTarget.MEDIA and not req.file_name:
+                self.browser_url_caught.emit(req.url)
+                return {"accepted": True, "mode": "video_picker", "url": req.url}
+
+            task = await self._qm.add_download(
+                url=req.url,
+                file_name=req.file_name or probe.suggested_filename,
+                route=RouteTarget.DIRECT,
+                total_bytes=req.file_size or (probe.total_bytes or 0),
+                accept_ranges=probe.accept_ranges,
+            )
+        except Exception:  # noqa: BLE001
+            task = await self._qm.add_download(
+                url=req.url,
+                file_name=req.file_name,
+                route=RouteTarget.DIRECT,
+                total_bytes=req.file_size,
+            )
+
+        self.browser_download_queued.emit(task.file_name)
+        return {"accepted": True, "mode": "queued", "task_id": task.id, "file_name": task.file_name}
+
+    async def _handle_browser_batch(
+        self, urls: list[str], referrer: str | None
+    ) -> dict[str, Any]:
+        del referrer
+        created = await self._qm.add_batch_urls(urls)
+        if created:
+            self.browser_download_queued.emit(f"{len(created)} batch links")
+        return {"accepted": True, "queued_count": len(created)}
+
     def _thread_main(self) -> None:
         asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._qm.start())
+        self._loop.run_until_complete(self._async_start())
         self._ready.set()
         self._loop.run_forever()
         pending = asyncio.all_tasks(self._loop)
@@ -273,4 +355,8 @@ class EngineBridge(QObject):
         self._submit(self._qm.set_task_speed_limit(task_id, kbps))
 
     def reload_settings_and_categories(self) -> None:
-        self._submit(self._qm.reload_settings_and_categories())
+        async def _job() -> None:
+            await self._qm.reload_settings_and_categories()
+            await self._sync_browser_server()
+
+        self._submit(_job())

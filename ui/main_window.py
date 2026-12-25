@@ -8,6 +8,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QDialog,
     QFrame,
@@ -105,6 +106,7 @@ class MainWindow(QMainWindow):
         self.bridge = EngineBridge(
             repository=self._repo,
             binary_manager=self._binary_manager,
+            enable_browser_server=not smoke_mode,
             parent=self,
         )
 
@@ -261,11 +263,14 @@ class MainWindow(QMainWindow):
 
         sb.addPermanentWidget(QLabel("Global Speed Cap:", self))
         self.spin_status_limit = QSpinBox(self)
+        self.spin_status_limit.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_status_limit.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.spin_status_limit.setRange(0, 1_000_000)
         self.spin_status_limit.setSingleStep(256)
         self.spin_status_limit.setSpecialValueText("Unlimited")
         self.spin_status_limit.setSuffix(" KB/s")
-        self.spin_status_limit.setFixedWidth(124)
+        self.spin_status_limit.setFixedWidth(114)
+        self.spin_status_limit.setToolTip("Type a speed limit in KB/s (0 = Unlimited) or scroll mouse wheel")
         self.spin_status_limit.valueChanged.connect(self._on_status_speed_spin_changed)
         sb.addPermanentWidget(self.spin_status_limit)
 
@@ -311,9 +316,18 @@ class MainWindow(QMainWindow):
         self.bridge.aggregate_speed_changed.connect(self._on_aggregate_speed_changed)
         self.bridge.task_completed.connect(self._on_task_completed)
         self.bridge.queue_finished.connect(self._on_queue_finished)
+        self.bridge.browser_url_caught.connect(self._on_browser_url_caught)
+        self.bridge.browser_download_queued.connect(self._on_browser_download_queued)
         self.bridge.engine_error.connect(
             lambda msg: self.statusBar().showMessage(f"Engine error: {msg}", 6000)
         )
+
+    def _on_browser_url_caught(self, url: str) -> None:
+        self._restore_from_tray()
+        self.open_add_url_dialog(url)
+
+    def _on_browser_download_queued(self, label: str) -> None:
+        self.statusBar().showMessage(f"Caught from Browser Extension: {label}", 5000)
 
     def _refresh_theme_icons(self) -> None:
         is_dark = self._theme_manager.is_dark

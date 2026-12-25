@@ -57,6 +57,7 @@ class SettingsDialog(QDialog):
         self._build_general_tab()
         self._build_categories_tab()
         self._build_scheduler_tab()
+        self._build_browser_tab()
         self._build_engines_tab()
 
         buttons = QDialogButtonBox(
@@ -201,6 +202,39 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(page, "Scheduler & Power")
 
     # ------------------------------------------------------------------
+    # Tab 4: Browser Extension Integration
+    # ------------------------------------------------------------------
+
+    def _build_browser_tab(self) -> None:
+        page = QWidget(self)
+        form = QFormLayout(page)
+
+        self.chk_browser_bridge = QCheckBox(
+            "Enable local HTTP bridge for Chrome, Edge, Brave & Firefox extensions",
+            page,
+        )
+        self.chk_browser_bridge.setChecked(self._settings.browser_integration_enabled)
+        form.addRow("Browser Bridge:", self.chk_browser_bridge)
+
+        self.spin_bridge_port = QSpinBox(page)
+        self.spin_bridge_port.setRange(1024, 65535)
+        self.spin_bridge_port.setValue(self._settings.browser_bridge_port)
+        form.addRow("Local Loopback Port:", self.spin_bridge_port)
+
+        guide = QLabel(
+            "Endpoint: http://127.0.0.1:"
+            f"{self._settings.browser_bridge_port}/api/v1/ping\n\n"
+            "Install the FluxDM Web Extension in Chrome / Edge / Brave / Firefox to "
+            "automatically catch downloads, right-click links, and send non-DRM page media "
+            "directly to FluxDM.",
+            page,
+        )
+        guide.setWordWrap(True)
+        form.addRow("How It Works:", guide)
+
+        self.tabs.addTab(page, "Browser Extension")
+
+    # ------------------------------------------------------------------
     # Tab 4: Binary Manager (aria2c, yt-dlp, ffmpeg)
     # ------------------------------------------------------------------
 
@@ -289,6 +323,8 @@ class SettingsDialog(QDialog):
             post_queue_action=str(
                 self.combo_post_action.currentData() or PostQueueAction.NONE.value
             ),
+            browser_integration_enabled=self.chk_browser_bridge.isChecked(),
+            browser_bridge_port=int(self.spin_bridge_port.value()),
         )
 
     def _save_and_accept(self) -> None:
