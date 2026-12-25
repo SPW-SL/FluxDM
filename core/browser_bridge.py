@@ -10,9 +10,13 @@ from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlparse
 
+from core.cookie_manager import save_extension_cookies
+from core.torrent_utils import is_magnet_uri
+from core.version import __version__
+
 DEFAULT_BRIDGE_PORT = 16888
-APP_BRIDGE_VERSION = "2.1.0"
-MAX_BODY_BYTES = 256 * 1024  # 256 KiB cap against malformed payloads
+APP_BRIDGE_VERSION = __version__
+MAX_BODY_BYTES = 512 * 1024  # 512 KiB cap supporting batch links & cookie sync
 
 ALLOWED_EXTENSION_SCHEMES = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
 
@@ -27,6 +31,7 @@ class CaughtDownloadRequest:
     user_agent: str | None = None
     file_size: int = 0
     interactive: bool = False
+    synced_cookies: int = 0
 
 
 def is_trusted_extension_request(headers: dict[str, str]) -> bool:
@@ -171,18 +176,44 @@ class BrowserBridgeServer:
                 await self._send_json(writer, HTTPStatus.OK, info, cors_origin=cors_origin)
                 return
 
+            if method == "POST" and path == "/api/v1/cookies":
+                payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                raw_cookies = payload.get("cookies")
+                if not isinstance(raw_cookies, list):
+                    await self._send_json(
+                        writer,
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "'cookies' array required"},
+                        cors_origin=cors_origin,
+                    )
+                    return
+                synced = save_extension_cookies(raw_cookies)
+                await self._send_json(
+                    writer,
+                    HTTPStatus.OK,
+                    {"status": "ok", "synced_count": synced},
+                    cors_origin=cors_origin,
+                )
+                return
+
             if method == "POST" and path == "/api/v1/downloads":
                 payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
                 raw_url = str(payload.get("url") or "").strip()
                 parsed = urlparse(raw_url)
-                if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                valid_http = parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+                if not (valid_http or is_magnet_uri(raw_url)):
                     await self._send_json(
                         writer,
                         HTTPStatus.BAD_REQUEST,
-                        {"error": "Valid http:// or https:// URL required"},
+                        {"error": "Valid http://, https://, or magnet:? URL required"},
                         cors_origin=cors_origin,
                     )
                     return
+
+                synced_count = 0
+                raw_cookies = payload.get("cookies")
+                if isinstance(raw_cookies, list) and raw_cookies:
+                    synced_count = save_extension_cookies(raw_cookies)
 
                 req = CaughtDownloadRequest(
                     url=raw_url,
@@ -195,6 +226,7 @@ class BrowserBridgeServer:
                     else None,
                     file_size=max(0, int(payload.get("file_size") or 0)),
                     interactive=bool(payload.get("interactive", False)),
+                    synced_cookies=synced_count,
                 )
                 result = await self._on_download(req)
                 await self._send_json(writer, HTTPStatus.ACCEPTED, result, cors_origin=cors_origin)
@@ -214,13 +246,17 @@ class BrowserBridgeServer:
                 valid_urls = [
                     str(u).strip()
                     for u in raw_urls
-                    if isinstance(u, str) and str(u).strip().startswith(("http://", "https://"))
+                    if isinstance(u, str)
+                    and (
+                        str(u).strip().startswith(("http://", "https://"))
+                        or is_magnet_uri(str(u).strip())
+                    )
                 ]
                 if not valid_urls:
                     await self._send_json(
                         writer,
                         HTTPStatus.BAD_REQUEST,
-                        {"error": "No valid HTTP/HTTPS URLs in batch"},
+                        {"error": "No valid HTTP/HTTPS or magnet:? URLs in batch"},
                         cors_origin=cors_origin,
                     )
                     return

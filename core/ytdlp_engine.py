@@ -13,7 +13,9 @@ from typing import Any
 import yt_dlp
 
 from core.aria2_engine import DirectTransferSnapshot
+from core.cookie_manager import resolve_ytdlp_cookie_options
 from core.models import (
+    AppSettings,
     DownloadStatus,
     DownloadTask,
     MediaFormatChoice,
@@ -123,9 +125,18 @@ def normalize_ytdlp_metadata(url: str, info: dict[str, Any]) -> MediaMetadata:
         raw_entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
         for idx, entry in enumerate(raw_entries, start=1):
             _check_drm_dict(entry)
-            entry_url = str(
-                entry.get("webpage_url") or entry.get("url") or entry.get("original_url") or url
-            )
+            raw_entry_url = str(
+                entry.get("webpage_url") or entry.get("url") or entry.get("original_url") or ""
+            ).strip()
+            if raw_entry_url.startswith(("http://", "https://")):
+                entry_url = raw_entry_url
+            else:
+                ie_key = str(entry.get("ie_key") or entry.get("extractor_key") or "").lower()
+                entry_id = str(entry.get("id") or raw_entry_url).strip()
+                if "youtube" in ie_key and entry_id:
+                    entry_url = f"https://www.youtube.com/watch?v={entry_id}"
+                else:
+                    entry_url = url
             entry_dur = (
                 int(entry["duration"]) if isinstance(entry.get("duration"), int | float) else None
             )
@@ -262,12 +273,44 @@ class YtDlpEngine:
         repository: DownloadRepository | None = None,
         binary_manager: BinaryManager | None = None,
         ydl_factory: Callable[[dict[str, Any]], Any] | None = None,
+        settings_provider: Callable[[], AppSettings] | None = None,
     ) -> None:
         self._repo = repository
         self._binary_manager = binary_manager or BinaryManager()
         self._ydl_factory = ydl_factory or yt_dlp.YoutubeDL
+        self._settings_provider = settings_provider
         self._states: dict[str, _ActiveMediaState] = {}
         self._global_speed_limit_kbps: int = 0
+
+    def _current_settings(self) -> AppSettings | None:
+        if self._settings_provider is not None:
+            return self._settings_provider()
+        if self._repo is not None:
+            return self._repo.get_settings()
+        return None
+
+    def _active_cookie_opts(self) -> dict[str, Any]:
+        return resolve_ytdlp_cookie_options(self._current_settings())
+
+    @staticmethod
+    def _enhance_bot_or_cookie_error(raw_msg: str) -> str:
+        lower = raw_msg.lower()
+        if (
+            "not a bot" in lower
+            or "sign in to confirm" in lower
+            or "cookies-from-browser" in lower
+        ):
+            return (
+                "YouTube requested a signed-in session ('Sign in to confirm you're not a bot'). "
+                "Click 'Sync Media Cookies' in the FluxDM Browser Extension popup "
+                "or configure cookies in Settings → Media & Cookies, then try again."
+            )
+        if "could not copy chrome cookie database" in lower or "dpapi" in lower:
+            return (
+                "Browser locked its cookie database while open. "
+                "Use the FluxDM Browser Extension's 'Sync Media Cookies' button or Firefox/cookies.txt in Settings."
+            )
+        return raw_msg
 
     def _ffmpeg_location(self) -> str | None:
         ff = self._binary_manager.detect_binary("ffmpeg")
@@ -283,6 +326,7 @@ class YtDlpEngine:
             "skip_download": True,
             "extract_flat": "in_playlist",
             "logger": _SilentLogger(),
+            **self._active_cookie_opts(),
         }
         ff_loc = self._ffmpeg_location()
         if ff_loc:
@@ -295,7 +339,8 @@ class YtDlpEngine:
             raise
         except Exception as exc:  # noqa: BLE001
             _check_drm_error_message(str(exc))
-            raise MediaExtractionError(f"Failed to inspect media URL: {exc}") from exc
+            friendly = self._enhance_bot_or_cookie_error(str(exc))
+            raise MediaExtractionError(f"Failed to inspect media URL: {friendly}") from exc
 
         if not isinstance(info, dict):
             raise MediaExtractionError("yt-dlp returned empty metadata for URL.")
@@ -344,6 +389,7 @@ class YtDlpEngine:
             "concurrent_fragment_downloads": max(1, min(16, int(task.connections))),
             "logger": _SilentLogger(),
             "postprocessors": postprocessors,
+            **self._active_cookie_opts(),
         }
 
         if not media_opts.audio_only:
@@ -561,7 +607,7 @@ class YtDlpEngine:
             state.speed_bps = 0.0
             try:
                 _check_drm_error_message(str(exc))
-                task.error_message = str(exc)
+                task.error_message = self._enhance_bot_or_cookie_error(str(exc))
             except UnsupportedDRMError as drm_err:
                 task.error_message = str(drm_err)
             task.status = DownloadStatus.FAILED
