@@ -66,8 +66,11 @@ class SpeedSparklineWidget(QWidget):
         self._samples: deque[float] = deque([0.0] * 32, maxlen=32)
 
     def push_speed(self, speed_bps: float) -> None:
-        self._samples.append(max(0.0, float(speed_bps)))
-        self.update()
+        val = max(0.0, float(speed_bps))
+        was_idle = max(self._samples, default=0.0) <= 0.0
+        self._samples.append(val)
+        if not (was_idle and val <= 0.0):
+            self.update()
 
     def seed_demo_curve(self, peak_bps: float) -> None:
         """Populate a smooth realistic ramp curve when rendering previews or active bursts."""
@@ -316,6 +319,9 @@ class CollapsibleSidebar(QFrame):
             self.category_list.addItem(item)
         layout.addWidget(self.category_list, 1)
 
+        self._last_status_counts: dict[str, int] = {}
+        self._last_cat_counts: dict[str, int] = {}
+
         self.status_list.setCurrentRow(0)
         self.status_list.itemClicked.connect(self._on_status_clicked)
         self.category_list.itemClicked.connect(self._on_category_clicked)
@@ -340,10 +346,11 @@ class CollapsibleSidebar(QFrame):
         self.sparkline.update()
 
     def update_telemetry(self, speed_text: str, total_speed_bps: float, active_count: int) -> None:
-        self.lbl_speed_hero.setText(speed_text)
-        self.lbl_active_pill.setText(
-            f"{active_count} active" if active_count > 0 else "Idle"
-        )
+        if self.lbl_speed_hero.text() != speed_text:
+            self.lbl_speed_hero.setText(speed_text)
+        pill_text = f"{active_count} active" if active_count > 0 else "Idle"
+        if self.lbl_active_pill.text() != pill_text:
+            self.lbl_active_pill.setText(pill_text)
         self.sparkline.push_speed(total_speed_bps)
 
     def toggle_collapsed(self) -> None:
@@ -360,7 +367,7 @@ class CollapsibleSidebar(QFrame):
         self.filter_changed.emit(kind, val)
 
     def update_counts(self, tasks: list[DownloadTask]) -> None:
-        """Refresh live task counts on status and category rail items."""
+        """Refresh live task counts on status and category rail items only when counts change."""
         counts_by_status = {
             "all": len(tasks),
             "downloading": sum(1 for t in tasks if t.status == DownloadStatus.DOWNLOADING),
@@ -369,25 +376,35 @@ class CollapsibleSidebar(QFrame):
             ),
             "completed": sum(1 for t in tasks if t.status == DownloadStatus.COMPLETED),
         }
-        for idx in range(self.status_list.count()):
-            item = self.status_list.item(idx)
-            _, key = item.data(ROLE_FILTER)
-            base_title = item.data(ROLE_BASE_TITLE)
-            cnt = counts_by_status.get(key, 0)
-            item.setData(ROLE_COUNT, cnt)
-            item.setText(f"{base_title} ({cnt})" if cnt > 0 else base_title)
 
-        counts_by_cat: dict[str, int] = {}
+        raw_cat: dict[str, int] = {}
         for t in tasks:
-            counts_by_cat[t.category] = counts_by_cat.get(t.category, 0) + 1
+            raw_cat[t.category] = raw_cat.get(t.category, 0) + 1
+        counts_by_cat = {cat: raw_cat.get(cat, 0) for cat in CATEGORY_FILTERS}
 
-        for idx in range(self.category_list.count()):
-            item = self.category_list.item(idx)
-            _, cat = item.data(ROLE_FILTER)
-            base_title = item.data(ROLE_BASE_TITLE)
-            cnt = counts_by_cat.get(cat, 0)
-            item.setData(ROLE_COUNT, cnt)
-            item.setText(f"{base_title} ({cnt})" if cnt > 0 else base_title)
+        status_changed = counts_by_status != self._last_status_counts
+        cat_changed = counts_by_cat != self._last_cat_counts
+        if not status_changed and not cat_changed:
+            return
 
-        self.status_list.viewport().update()
-        self.category_list.viewport().update()
+        if status_changed:
+            self._last_status_counts = counts_by_status
+            for idx in range(self.status_list.count()):
+                item = self.status_list.item(idx)
+                _, key = item.data(ROLE_FILTER)
+                base_title = item.data(ROLE_BASE_TITLE)
+                cnt = counts_by_status.get(key, 0)
+                item.setData(ROLE_COUNT, cnt)
+                item.setText(f"{base_title} ({cnt})" if cnt > 0 else base_title)
+            self.status_list.viewport().update()
+
+        if cat_changed:
+            self._last_cat_counts = counts_by_cat
+            for idx in range(self.category_list.count()):
+                item = self.category_list.item(idx)
+                _, cat = item.data(ROLE_FILTER)
+                base_title = item.data(ROLE_BASE_TITLE)
+                cnt = counts_by_cat.get(cat, 0)
+                item.setData(ROLE_COUNT, cnt)
+                item.setText(f"{base_title} ({cnt})" if cnt > 0 else base_title)
+            self.category_list.viewport().update()

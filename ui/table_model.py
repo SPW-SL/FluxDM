@@ -6,17 +6,28 @@ from urllib.parse import urlparse
 
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QEvent,
     QModelIndex,
     QPointF,
     QRectF,
     QSortFilterProxyModel,
     Qt,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTableView,
+    QWidget,
 )
 
 from core.models import DownloadStatus, DownloadTask
@@ -76,13 +87,97 @@ def format_eta(seconds: int | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def _paint_row_bg(painter: QPainter, option: QStyleOptionViewItem, is_dark: bool) -> None:
+def _task_row_signature(task: DownloadTask) -> tuple[object, ...]:
+    """Lightweight visual fingerprint of a row so unchanged rows are never repainted."""
+    active = task.status == DownloadStatus.DOWNLOADING
+    return (
+        task.id,
+        task.file_name,
+        task.category,
+        task.engine_type.value,
+        task.status.value,
+        task.url,
+        task.total_bytes,
+        task.downloaded_bytes,
+        round(task.progress_percent, 1),
+        format_speed(task.speed_bps) if active else "",
+        format_eta(task.eta_seconds) if active else "",
+        task.active_connections if active else 0,
+        task.connections,
+        task.error_message,
+    )
+
+
+class DownloadTableView(QTableView):
+    """QTableView tracking the hovered row so all 7 columns highlight uniformly without cell flicker."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hovered_row: int = -1
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+
+    @property
+    def hovered_row(self) -> int:
+        return self._hovered_row
+
+    def _repaint_row(self, row: int) -> None:
+        model = self.model()
+        if model is None or row < 0 or row >= model.rowCount():
+            return
+        first_rect = self.visualRect(model.index(row, 0))
+        last_rect = self.visualRect(model.index(row, max(0, model.columnCount() - 1)))
+        row_rect = first_rect.united(last_rect)
+        if row_rect.isValid():
+            self.viewport().update(row_rect)
+
+    def _set_hovered_row(self, new_row: int) -> None:
+        if new_row == self._hovered_row:
+            return
+        old_row = self._hovered_row
+        self._hovered_row = new_row
+        self._repaint_row(old_row)
+        self._repaint_row(new_row)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        idx = self.indexAt(pos)
+        self._set_hovered_row(idx.row() if idx.isValid() else -1)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        self._set_hovered_row(-1)
+        super().leaveEvent(event)
+
+
+def _paint_row_bg(
+    painter: QPainter,
+    option: QStyleOptionViewItem,
+    index: QModelIndex,
+    is_dark: bool,
+) -> None:
     if option.state & QStyle.StateFlag.State_Selected:
         sel_bg = QColor("#1B2A46") if is_dark else QColor("#E0E7FF")
         painter.fillRect(option.rect, sel_bg)
-    elif option.state & QStyle.StateFlag.State_MouseOver:
-        hov_bg = QColor("#152033") if is_dark else QColor("#F1F5F9")
+        return
+
+    widget = option.widget
+    if isinstance(widget, DownloadTableView):
+        is_hovered = widget.hovered_row == index.row()
+    else:
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+    if is_hovered:
+        hov_bg = QColor("#162238") if is_dark else QColor("#F1F5F9")
         painter.fillRect(option.rect, hov_bg)
+        return
+
+    is_alt = (index.row() % 2) == 1
+    if is_dark:
+        base_bg = QColor("#131B2C") if is_alt else QColor("#111827")
+    else:
+        base_bg = QColor("#F9FBFD") if is_alt else QColor("#FFFFFF")
+    painter.fillRect(option.rect, base_bg)
 
 
 class DownloadTableModel(QAbstractTableModel):
@@ -91,6 +186,7 @@ class DownloadTableModel(QAbstractTableModel):
     def __init__(self, parent: object | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._tasks: list[DownloadTask] = []
+        self._row_signatures: list[tuple[object, ...]] = []
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008
         return 0 if parent.isValid() else len(self._tasks)
@@ -116,21 +212,42 @@ class DownloadTableModel(QAbstractTableModel):
         return None
 
     def update_tasks(self, new_tasks: list[DownloadTask]) -> None:
-        """Synchronize task rows without losing selection when task count is unchanged."""
+        """Synchronize task rows and emit dataChanged only for rows whose visible cells changed."""
         old_ids = [t.id for t in self._tasks]
         new_ids = [t.id for t in new_tasks]
+        new_sigs = [_task_row_signature(t) for t in new_tasks]
 
         if old_ids != new_ids:
             self.beginResetModel()
             self._tasks = list(new_tasks)
+            self._row_signatures = new_sigs
             self.endResetModel()
             return
 
+        old_sigs = self._row_signatures
         self._tasks = list(new_tasks)
-        if self._tasks:
-            top_left = self.index(0, 0)
-            bottom_right = self.index(len(self._tasks) - 1, len(COLUMNS) - 1)
-            self.dataChanged.emit(top_left, bottom_right)
+        self._row_signatures = new_sigs
+
+        if not self._tasks:
+            return
+
+        last_col = len(COLUMNS) - 1
+        span_start: int | None = None
+        for row_idx, (old_s, new_s) in enumerate(zip(old_sigs, new_sigs, strict=False)):
+            if old_s != new_s:
+                if span_start is None:
+                    span_start = row_idx
+            elif span_start is not None:
+                self.dataChanged.emit(
+                    self.index(span_start, 0),
+                    self.index(row_idx - 1, last_col),
+                )
+                span_start = None
+        if span_start is not None:
+            self.dataChanged.emit(
+                self.index(span_start, 0),
+                self.index(len(self._tasks) - 1, last_col),
+            )
 
     def task_at(self, row: int) -> DownloadTask | None:
         if 0 <= row < len(self._tasks):
@@ -285,7 +402,7 @@ class FileNameItemDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         is_dark = is_dark_theme_active()
-        _paint_row_bg(painter, option, is_dark)
+        _paint_row_bg(painter, option, index, is_dark)
 
         # Left accent stripe on selected row
         if option.state & QStyle.StateFlag.State_Selected:
@@ -367,7 +484,7 @@ class ProgressBarDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         is_dark = is_dark_theme_active()
-        _paint_row_bg(painter, option, is_dark)
+        _paint_row_bg(painter, option, index, is_dark)
 
         cell = QRectF(option.rect).adjusted(10.0, 8.0, -10.0, -8.0)
 
@@ -429,6 +546,46 @@ class ProgressBarDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class MetricTextDelegate(QStyledItemDelegate):
+    """Paints tabular metric columns (Size, Speed, Time Left, Threads) with uniform row hover."""
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        painter.save()
+        is_dark = is_dark_theme_active()
+        _paint_row_bg(painter, option, index, is_dark)
+
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        if text:
+            fg_data = index.data(Qt.ItemDataRole.ForegroundRole)
+            if isinstance(fg_data, QColor):
+                fg = fg_data
+            elif option.state & QStyle.StateFlag.State_Selected:
+                fg = QColor("#F8FAFC") if is_dark else QColor("#0F172A")
+            else:
+                fg = QColor("#CBD5E1") if is_dark else QColor("#334155")
+
+            align_raw = index.data(Qt.ItemDataRole.TextAlignmentRole)
+            align = (
+                Qt.AlignmentFlag(int(align_raw))
+                if isinstance(align_raw, int)
+                else (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            )
+            font = QFont(option.font)
+            if index.column() == COL_SPEED and isinstance(fg_data, QColor):
+                font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            painter.setPen(fg)
+            txt_rect = QRectF(option.rect).adjusted(10.0, 0.0, -12.0, 0.0)
+            painter.drawText(txt_rect, align, text)
+
+        painter.restore()
+
+
 class StatusBadgeDelegate(QStyledItemDelegate):
     """Paints a harmonized soft-tinted semantic status pill with indicator dot."""
 
@@ -461,7 +618,7 @@ class StatusBadgeDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         is_dark = is_dark_theme_active()
-        _paint_row_bg(painter, option, is_dark)
+        _paint_row_bg(painter, option, index, is_dark)
 
         tokens = self.DARK_TOKENS if is_dark else self.LIGHT_TOKENS
         label, fg_hex, bg_hex = tokens.get(status, tokens[DownloadStatus.QUEUED.value])

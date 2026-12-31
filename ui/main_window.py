@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QPoint, Qt
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QStackedWidget,
-    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -61,7 +60,9 @@ from ui.table_model import (
     ROLE_TASK,
     DownloadFilterProxyModel,
     DownloadTableModel,
+    DownloadTableView,
     FileNameItemDelegate,
+    MetricTextDelegate,
     ProgressBarDelegate,
     StatusBadgeDelegate,
     format_bytes,
@@ -70,7 +71,13 @@ from ui.table_model import (
 from ui.themes.theme_manager import ThemeManager, style_button
 from ui.toolbar import MainToolBar
 from ui.tray import TrayController
-from ui.workers import BinaryCheckWorker, EngineBridge, UpdateCheckWorker
+from ui.workers import (
+    BinaryCheckWorker,
+    EngineBridge,
+    UpdateCheckWorker,
+    shutdown_tracked_workers,
+    track_background_worker,
+)
 from utils.binaries import BinaryManager, BinaryStatus
 from utils.desktop import open_file_natively, reveal_in_file_manager
 from utils.paths import get_asset_path
@@ -104,6 +111,7 @@ class MainWindow(QMainWindow):
         self._startup_bin_worker: BinaryCheckWorker | None = None
         self._startup_update_worker: UpdateCheckWorker | None = None
         self._latest_update_result: UpdateCheckResult | None = None
+        self._active_add_dialog: AddUrlDialog | None = None
         self._active_view_label = "All Downloads"
         self._all_tasks_cache: list[DownloadTask] = []
 
@@ -177,12 +185,15 @@ class MainWindow(QMainWindow):
         self.proxy_model = DownloadFilterProxyModel(self)
         self.proxy_model.setSourceModel(self.table_model)
 
-        self.table_view = QTableView(self.workspace_card)
+        self.table_view = DownloadTableView(self.workspace_card)
         self.table_view.setModel(self.proxy_model)
-        self.table_view.setMouseTracking(True)
-        self.table_view.viewport().setMouseTracking(True)
+        metric_delegate = MetricTextDelegate(self.table_view)
         self.table_view.setItemDelegateForColumn(COL_NAME, FileNameItemDelegate(self.table_view))
+        self.table_view.setItemDelegateForColumn(COL_SIZE, metric_delegate)
         self.table_view.setItemDelegateForColumn(COL_PROGRESS, ProgressBarDelegate(self.table_view))
+        self.table_view.setItemDelegateForColumn(COL_SPEED, metric_delegate)
+        self.table_view.setItemDelegateForColumn(COL_ETA, metric_delegate)
+        self.table_view.setItemDelegateForColumn(COL_CONNECTIONS, metric_delegate)
         self.table_view.setItemDelegateForColumn(COL_STATUS, StatusBadgeDelegate(self.table_view))
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -395,18 +406,20 @@ class MainWindow(QMainWindow):
             1 for t in self._all_tasks_cache if t.status == DownloadStatus.COMPLETED
         )
 
-        self.lbl_view_title.setText(self._active_view_label)
+        if self.lbl_view_title.text() != self._active_view_label:
+            self.lbl_view_title.setText(self._active_view_label)
         parts = [f"{visible_rows} item{'s' if visible_rows != 1 else ''}"]
         if total_bytes > 0:
             parts.append(f"{format_bytes(total_bytes)} total")
         if done_count > 0:
             parts.append(f"{done_count} completed")
-        self.lbl_view_summary.setText("  ·  ".join(parts))
+        summary_text = "  ·  ".join(parts)
+        if self.lbl_view_summary.text() != summary_text:
+            self.lbl_view_summary.setText(summary_text)
 
-        if total_rows == 0 or visible_rows == 0:
-            self.content_stack.setCurrentWidget(self.empty_page)
-        else:
-            self.content_stack.setCurrentWidget(self.table_view)
+        target_page = self.empty_page if (total_rows == 0 or visible_rows == 0) else self.table_view
+        if self.content_stack.currentWidget() is not target_page:
+            self.content_stack.setCurrentWidget(target_page)
 
     def _sync_toolbar_from_settings(self) -> None:
         settings = self._repo.get_settings()
@@ -424,7 +437,8 @@ class MainWindow(QMainWindow):
         self.clipboard_watcher.set_enabled(settings.clipboard_monitor)
 
     def _run_initial_binary_check(self) -> None:
-        worker = BinaryCheckWorker(self._binary_manager, allow_network=False, parent=self)
+        worker = BinaryCheckWorker(self._binary_manager, allow_network=False, parent=None)
+        track_background_worker(worker)
         worker.finished_check.connect(self._on_initial_binaries_checked)
         self._startup_bin_worker = worker
         worker.start()
@@ -437,7 +451,8 @@ class MainWindow(QMainWindow):
         self.lbl_engine_info.setText("  ·  ".join(parts))
 
     def _run_startup_update_check(self) -> None:
-        worker = UpdateCheckWorker(self)
+        worker = UpdateCheckWorker(None)
+        track_background_worker(worker)
         worker.check_finished.connect(self._on_startup_update_checked)
         self._startup_update_worker = worker
         worker.start()
@@ -499,6 +514,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def open_add_url_dialog(self, initial_url: str = "") -> None:
+        if self._active_add_dialog is not None and self._active_add_dialog.isVisible():
+            if initial_url.strip():
+                self._active_add_dialog.set_target_url(initial_url)
+            self._active_add_dialog.raise_()
+            self._active_add_dialog.activateWindow()
+            return
+
         settings = self._repo.get_settings()
         dlg = AddUrlDialog(
             self.bridge,
@@ -507,9 +529,13 @@ class MainWindow(QMainWindow):
             on_open_cookie_settings=lambda: self.open_settings_dialog(initial_tab="cookies"),
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.clipboard_watcher.ignore_url(dlg.edit_url.text())
-            dlg.enqueue_into_bridge()
+        self._active_add_dialog = dlg
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.clipboard_watcher.ignore_url(dlg.edit_url.text())
+                dlg.enqueue_into_bridge()
+        finally:
+            self._active_add_dialog = None
 
     def open_batch_dialog(self) -> None:
         settings = self._repo.get_settings()
@@ -739,9 +765,37 @@ class MainWindow(QMainWindow):
     # Live Engine Event Handlers & Window Lifecycle
     # ------------------------------------------------------------------
 
+    def _restore_selected_ids(self, selected_ids: set[str], v_scroll: int) -> None:
+        sel_model = self.table_view.selectionModel()
+        if sel_model is not None and selected_ids:
+            selection = QItemSelection()
+            last_col = max(0, self.proxy_model.columnCount() - 1)
+            for proxy_row in range(self.proxy_model.rowCount()):
+                p_idx = self.proxy_model.index(proxy_row, 0)
+                task = p_idx.data(ROLE_TASK)
+                if isinstance(task, DownloadTask) and task.id in selected_ids:
+                    selection.select(p_idx, self.proxy_model.index(proxy_row, last_col))
+            if not selection.isEmpty():
+                sel_model.select(
+                    selection,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        vbar = self.table_view.verticalScrollBar()
+        if vbar is not None and v_scroll > 0:
+            vbar.setValue(min(v_scroll, vbar.maximum()))
+
     def _on_tasks_updated(self, tasks: list[DownloadTask]) -> None:
+        ids_changed = [t.id for t in self._all_tasks_cache] != [t.id for t in tasks]
+        selected_ids = {t.id for t in self.selected_tasks()} if ids_changed else set()
+        vbar = self.table_view.verticalScrollBar()
+        v_scroll = vbar.value() if (ids_changed and vbar is not None) else 0
+
         self._all_tasks_cache = list(tasks)
         self.table_model.update_tasks(tasks)
+        if ids_changed and (selected_ids or v_scroll > 0):
+            self._restore_selected_ids(selected_ids, v_scroll)
+
         self.sidebar.update_counts(tasks)
         self._refresh_workspace_header()
 
@@ -753,7 +807,9 @@ class MainWindow(QMainWindow):
 
     def _on_aggregate_speed_changed(self, total_speed_bps: float, active_count: int) -> None:
         speed_txt = format_speed(total_speed_bps) if total_speed_bps > 0 else "0 B/s"
-        self.lbl_live_speed.setText(f"{speed_txt}  ·  {active_count} active")
+        live_label = f"{speed_txt}  ·  {active_count} active"
+        if self.lbl_live_speed.text() != live_label:
+            self.lbl_live_speed.setText(live_label)
         self.sidebar.update_telemetry(speed_txt, total_speed_bps, active_count)
         self.tray.update_transfer_speed(total_speed_bps, active_count)
 
@@ -792,10 +848,26 @@ class MainWindow(QMainWindow):
             self.tray.notify("FluxDM Running in Tray", "Downloads continue in the background.")
             return
 
-        if self._startup_bin_worker is not None and self._startup_bin_worker.isRunning():
-            self._startup_bin_worker.wait(1000)
-        if self._startup_update_worker is not None and self._startup_update_worker.isRunning():
-            self._startup_update_worker.wait(1000)
+        # Dismiss visible window & tray icon immediately before awaiting background shutdown
         self.tray.hide()
+        self.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+
+        if self._startup_bin_worker is not None:
+            try:
+                self._startup_bin_worker.finished_check.disconnect(self._on_initial_binaries_checked)
+            except (RuntimeError, TypeError):
+                pass
+            self._startup_bin_worker = None
+        if self._startup_update_worker is not None:
+            try:
+                self._startup_update_worker.check_finished.disconnect(self._on_startup_update_checked)
+            except (RuntimeError, TypeError):
+                pass
+            self._startup_update_worker = None
+
         self.bridge.shutdown()
+        shutdown_tracked_workers(timeout_ms=600)
         event.accept()

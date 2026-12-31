@@ -106,6 +106,9 @@ class DetailsDrawer(QFrame):
         self.setObjectName("DetailsDrawer")
         self._current_task: DownloadTask | None = None
         self._is_dark: bool = True
+        self._rendered_badge_key: tuple[str, bool] | None = None
+        self._status_style_kind: str = "normal"
+        self._open_check_key: tuple[str, str] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
@@ -208,7 +211,27 @@ class DetailsDrawer(QFrame):
             self._update_category_pixmap(self._current_task.category)
         self.segment_bar.update()
 
+    @staticmethod
+    def _set_text_if_changed(label: QLabel, text: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+
+    def _set_status_style(self, kind: str) -> None:
+        if kind == self._status_style_kind:
+            return
+        self._status_style_kind = kind
+        if kind == "error":
+            self.lbl_status_note.setStyleSheet("color: #FB7185; font-weight: 600;")
+        elif kind == "verified":
+            self.lbl_status_note.setStyleSheet("color: #34D399; font-weight: 600;")
+        else:
+            self.lbl_status_note.setStyleSheet("")
+
     def _update_category_pixmap(self, category: str) -> None:
+        key = (category, self._is_dark)
+        if self._rendered_badge_key == key:
+            return
+        self._rendered_badge_key = key
         scale = 2
         px = QPixmap(30 * scale, 30 * scale)
         px.setDevicePixelRatio(float(scale))
@@ -223,44 +246,54 @@ class DetailsDrawer(QFrame):
         self._current_task = task
 
         self._update_category_pixmap(task.category)
-        self.lbl_title.setText(task.file_name)
+        self._set_text_if_changed(self.lbl_title, task.file_name)
         eng = "YT-DLP" if task.engine_type.value == "ytdlp" else task.engine_type.value.upper().replace("_", " ")
-        self.lbl_engine_chip.setText(f"{eng}  ·  {task.category}")
+        self._set_text_if_changed(self.lbl_engine_chip, f"{eng}  ·  {task.category}")
 
         url_preview = task.url if len(task.url) <= 78 else f"{task.url[:75]}..."
-        self.lbl_url.setText(f"Source:  {url_preview}")
-        self.lbl_url.setToolTip(task.url)
+        self._set_text_if_changed(self.lbl_url, f"Source:  {url_preview}")
+        if is_new_selection or self.lbl_url.toolTip() != task.url:
+            self.lbl_url.setToolTip(task.url)
 
         path_str = str(task.target_path)
         path_preview = path_str if len(path_str) <= 74 else f"...{path_str[-71:]}"
-        self.lbl_path.setText(f"Destination:  {path_preview}")
-        self.lbl_path.setToolTip(path_str)
+        self._set_text_if_changed(self.lbl_path, f"Destination:  {path_preview}")
+        if is_new_selection or self.lbl_path.toolTip() != path_str:
+            self.lbl_path.setToolTip(path_str)
 
         self.segment_bar.set_segments(task.segments, task.progress_percent)
 
         if is_new_selection:
             self.spin_task_limit.setValue(task.speed_limit_kbps)
 
-        self.btn_open_file.setEnabled(
-            task.status == DownloadStatus.COMPLETED and task.target_path.exists()
-        )
+        open_key = (task.id, task.status.value)
+        if self._open_check_key != open_key:
+            self._open_check_key = open_key
+            self.btn_open_file.setEnabled(
+                task.status == DownloadStatus.COMPLETED and task.target_path.exists()
+            )
 
         if task.error_message:
-            self.lbl_status_note.setText(f"Error: {task.error_message}")
-            self.lbl_status_note.setStyleSheet("color: #FB7185; font-weight: 600;")
+            self._set_text_if_changed(self.lbl_status_note, f"Error: {task.error_message}")
+            self._set_status_style("error")
         elif task.checksum_sha256:
-            self.lbl_status_note.setText(f"Verified SHA-256: {task.checksum_sha256[:24]}...")
-            self.lbl_status_note.setToolTip(task.checksum_sha256)
-            self.lbl_status_note.setStyleSheet("color: #34D399; font-weight: 600;")
+            self._set_text_if_changed(
+                self.lbl_status_note, f"Verified SHA-256: {task.checksum_sha256[:24]}..."
+            )
+            if self.lbl_status_note.toolTip() != task.checksum_sha256:
+                self.lbl_status_note.setToolTip(task.checksum_sha256)
+            self._set_status_style("verified")
         else:
             seg_cnt = len(task.segments) or task.connections
             done_segs = sum(1 for s in task.segments if s.status == "completed")
-            self.lbl_status_note.setText(
-                f"Parallel Chunks: {done_segs}/{seg_cnt} completed  ·  {task.progress_percent:.1f}%"
+            self._set_text_if_changed(
+                self.lbl_status_note,
+                f"Parallel Chunks: {done_segs}/{seg_cnt} completed  ·  {task.progress_percent:.1f}%",
             )
-            self.lbl_status_note.setStyleSheet("")
+            self._set_status_style("normal")
 
-        self.show()
+        if not self.isVisible():
+            self.show()
 
     def _on_apply_limit(self) -> None:
         if self._current_task is not None:

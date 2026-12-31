@@ -29,7 +29,7 @@ from core.cookie_manager import clear_managed_cookies, cookie_store_summary
 from core.models import AppSettings, CategoryRule, PostQueueAction
 from db.repository import DownloadRepository
 from ui.themes.theme_manager import style_button
-from ui.workers import BinaryCheckWorker
+from ui.workers import BinaryCheckWorker, track_background_worker
 from utils.binaries import BinaryManager, BinaryStatus
 
 
@@ -82,7 +82,11 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        self._start_binary_scan(allow_network=False)
+        cached = self._binary_manager.cached_statuses
+        if cached is not None:
+            self._populate_binary_table(cached)
+        else:
+            self._start_binary_scan(allow_network=False)
 
     # ------------------------------------------------------------------
     # Tab 1: General & Transfers
@@ -412,8 +416,9 @@ class SettingsDialog(QDialog):
             return
         self.btn_update_engines.setEnabled(False)
         worker = BinaryCheckWorker(
-            self._binary_manager, allow_network=allow_network, parent=self
+            self._binary_manager, allow_network=allow_network, parent=None
         )
+        track_background_worker(worker)
         worker.progress_message.connect(self.lbl_bin_status.setText)
         worker.finished_check.connect(self._populate_binary_table)
         self._bin_worker = worker
@@ -460,9 +465,6 @@ class SettingsDialog(QDialog):
         )
 
     def _save_and_accept(self) -> None:
-        if self._bin_worker is not None and self._bin_worker.isRunning():
-            self._bin_worker.wait(1500)
-
         new_settings = self.updated_settings()
         self._repo.save_settings(new_settings)
 
@@ -485,3 +487,16 @@ class SettingsDialog(QDialog):
             )
 
         self.accept()
+
+    def done(self, result: int) -> None:
+        if self._bin_worker is not None:
+            for sig, slot in (
+                (self._bin_worker.progress_message, self.lbl_bin_status.setText),
+                (self._bin_worker.finished_check, self._populate_binary_table),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            self._bin_worker = None
+        super().done(result)

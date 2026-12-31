@@ -25,7 +25,7 @@ from core.version import APP_NAME, GITHUB_RELEASES_URL, __version__
 from ui.icons import brand_logo_pixmap
 from ui.table_model import format_bytes
 from ui.themes.theme_manager import style_button
-from ui.workers import UpdateCheckWorker, UpdateDownloadWorker
+from ui.workers import UpdateCheckWorker, UpdateDownloadWorker, track_background_worker
 
 MODE_DESCRIPTIONS: dict[str, str] = {
     "win_installer": "Windows Installed App (Silent In-Place Upgrade — no Setup wizard required)",
@@ -155,7 +155,8 @@ class UpdateDialog(QDialog):
         self.lbl_badge.setText("CHECKING")
         self.lbl_status.setText("Querying github.com/SPW-SL/FluxDM/releases/latest...")
 
-        worker = UpdateCheckWorker(self)
+        worker = UpdateCheckWorker(None)
+        track_background_worker(worker)
         worker.check_finished.connect(self._on_check_finished)
         worker.check_failed.connect(self._on_check_failed)
         self._check_worker = worker
@@ -200,7 +201,7 @@ class UpdateDialog(QDialog):
             self.lbl_headline.setText(f"FluxDM v{res.latest_version} is available!")
             self.lbl_badge.setText("UPDATE AVAILABLE")
             self.lbl_status.setText(
-                "Click 'Update & Restart Now' to download, verify SHA-256, and upgrade automatically."
+                "Click 'Update & Restart' to download, verify SHA-256, and upgrade automatically."
             )
             can_update = res.matched_asset is not None or res.install_mode == "git_source"
             self.btn_install.setEnabled(can_update)
@@ -238,7 +239,8 @@ class UpdateDialog(QDialog):
         self.progress.setValue(0)
         self.progress.show()
 
-        worker = UpdateDownloadWorker(res, parent=self)
+        worker = UpdateDownloadWorker(res, parent=None)
+        track_background_worker(worker)
         worker.progress_changed.connect(self._on_download_progress)
         worker.status_changed.connect(self.lbl_status.setText)
         worker.download_ready.connect(self._on_download_ready)
@@ -294,10 +296,28 @@ class UpdateDialog(QDialog):
         )
         QDesktopServices.openUrl(QUrl(target))
 
-    def reject(self) -> None:
-        if self._dl_worker is not None and self._dl_worker.isRunning():
+    def done(self, result: int) -> None:
+        if self._dl_worker is not None:
             self._dl_worker.cancel()
-            self._dl_worker.wait(1500)
-        if self._check_worker is not None and self._check_worker.isRunning():
-            self._check_worker.wait(1000)
-        super().reject()
+            for sig, slot in (
+                (self._dl_worker.progress_changed, self._on_download_progress),
+                (self._dl_worker.status_changed, self.lbl_status.setText),
+                (self._dl_worker.download_ready, self._on_download_ready),
+                (self._dl_worker.download_failed, self._on_download_failed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            self._dl_worker = None
+        if self._check_worker is not None:
+            for sig, slot in (
+                (self._check_worker.check_finished, self._on_check_finished),
+                (self._check_worker.check_failed, self._on_check_failed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            self._check_worker = None
+        super().done(result)

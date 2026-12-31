@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui.workers import ChecksumWorker
+from ui.workers import ChecksumWorker, track_background_worker
 
 
 class ChecksumDialog(QDialog):
@@ -88,7 +88,8 @@ class ChecksumDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        self._worker = ChecksumWorker(self._file_path, parent=self)
+        self._worker = ChecksumWorker(self._file_path, parent=None)
+        track_background_worker(self._worker)
         self._worker.progress_changed.connect(self.progress.setValue)
         self._worker.checksum_ready.connect(self._on_ready)
         self._worker.checksum_failed.connect(self._on_failed)
@@ -136,8 +137,15 @@ class ChecksumDialog(QDialog):
             self.lbl_verdict.setText("MISMATCH — Hash does NOT match SHA-256 or MD5!")
             self.lbl_verdict.setStyleSheet("color: #ef4444; font-weight: 700;")
 
-    def reject(self) -> None:
-        if self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(1500)
-        super().reject()
+    def done(self, result: int) -> None:
+        self._worker.cancel()
+        for sig, slot in (
+            (self._worker.progress_changed, self.progress.setValue),
+            (self._worker.checksum_ready, self._on_ready),
+            (self._worker.checksum_failed, self._on_failed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        super().done(result)

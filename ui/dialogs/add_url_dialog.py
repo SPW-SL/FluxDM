@@ -163,6 +163,27 @@ class AddUrlDialog(QDialog):
         if initial_url.strip():
             QTimer.singleShot(50, self._trigger_probe)
 
+    def set_target_url(self, url: str) -> None:
+        """Replace the dialog's target URL in-place without opening a nested modal."""
+        cleaned = url.strip()
+        if not cleaned:
+            return
+        self._debounce.stop()
+        self._last_probe = None
+        self._selected_media_items.clear()
+        self.edit_filename.clear()
+        self.edit_url.setText(cleaned)
+        self._trigger_probe()
+
+    def done(self, result: int) -> None:
+        self._debounce.stop()
+        self._active_request_id = ""
+        try:
+            self._bridge.probe_finished.disconnect(self._on_probe_finished)
+        except (RuntimeError, TypeError):
+            pass
+        super().done(result)
+
     def _selected_override(self) -> RouteTarget | None:
         val = str(self.combo_mode.currentData() or "auto")
         if val == RouteTarget.DIRECT.value:
