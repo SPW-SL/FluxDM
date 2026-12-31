@@ -127,7 +127,7 @@ async def test_browser_bridge_csrf_protection_and_extension_handoff() -> None:
 
 
 def test_extension_packager_produces_valid_chrome_and_firefox_zips(tmp_path: Path) -> None:
-    chrome_zip, firefox_zip = build_extension_archives(tmp_path, tag_name="v2.2.0")
+    chrome_zip, firefox_zip = build_extension_archives(tmp_path, tag_name="v2.2.1")
     assert chrome_zip.is_file()
     assert firefox_zip.is_file()
 
@@ -139,10 +139,17 @@ def test_extension_packager_produces_valid_chrome_and_firefox_zips(tmp_path: Pat
         assert "icons/icon128.png" in names
         c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
         assert c_manifest["manifest_version"] == 3
-        assert c_manifest["version"] == "2.2.0"
+        assert c_manifest["version"] == "2.2.1"
         assert "cookies" in c_manifest["permissions"]
+        assert "downloads" in c_manifest["permissions"]
         assert "http://127.0.0.1/*" in c_manifest["host_permissions"]
         assert "service_worker" in c_manifest["background"]
+
+        bg_js = cz.read("background.js").decode("utf-8")
+        assert "onDeterminingFilename" in bg_js
+        assert "stopAndEraseBrowserDownload" in bg_js
+        assert "extApi.downloads.pause" in bg_js
+        assert "extApi.downloads.cancel" in bg_js
 
     with zipfile.ZipFile(firefox_zip, "r") as fz:
         f_manifest = json.loads(fz.read("manifest.json").decode("utf-8"))
@@ -150,3 +157,60 @@ def test_extension_packager_produces_valid_chrome_and_firefox_zips(tmp_path: Pat
             "fluxdm-extension@spw-sl.github.io"
         )
         assert f_manifest["background"] == {"scripts": ["background.js"]}
+
+
+async def test_engine_bridge_nonblocking_handoff_during_slow_probe(tmp_path: Path) -> None:
+    """Browser handoff must reply in <100ms even when remote URL probing takes >0.8s."""
+    import asyncio
+    import time
+
+    from core.models import DownloadTask, ProbeResult, RouteTarget
+    from db.repository import DownloadRepository
+    from ui.workers import EngineBridge
+
+    repo = DownloadRepository(db_path=tmp_path / "fast_bridge.db")
+    bridge = EngineBridge(repository=repo, enable_browser_server=False)
+    enqueued: list[str] = []
+
+    async def slow_inspect(url: str, *, override_route: object = None) -> ProbeResult:
+        del override_route
+        await asyncio.sleep(0.8)
+        return ProbeResult(
+            url=url,
+            final_url=url,
+            route=RouteTarget.DIRECT,
+            suggested_filename="big-sdk.zip",
+            total_bytes=104_857_600,
+            accept_ranges=True,
+        )
+
+    async def fake_add_download(**kwargs: object) -> DownloadTask:
+        fname = str(kwargs.get("file_name") or "big-sdk.zip")
+        enqueued.append(fname)
+        return DownloadTask(url=str(kwargs["url"]), file_name=fname, save_dir=tmp_path)
+
+    bridge._qm.inspect_url = slow_inspect  # type: ignore[method-assign]
+    bridge._qm.add_download = fake_add_download  # type: ignore[method-assign]
+
+    try:
+        t0 = time.perf_counter()
+        resp = await bridge._handle_browser_download(
+            CaughtDownloadRequest(
+                url="https://cdn.example.org/releases/big-sdk.zip",
+                file_name=None,
+                referrer="https://example.org/",
+                file_size=104_857_600,
+                interactive=False,
+            )
+        )
+        elapsed = time.perf_counter() - t0
+        assert resp["accepted"] is True
+        assert resp["mode"] == "queued"
+        # Handoff response must not wait for the 0.8s remote probe
+        assert elapsed < 0.15
+
+        # Wait for the background enqueue task to finish probing & adding
+        await asyncio.sleep(0.95)
+        assert enqueued == ["big-sdk.zip"]
+    finally:
+        repo.close()

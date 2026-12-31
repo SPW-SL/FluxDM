@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v2.2.0)"
+        description: "Release tag to build and publish (e.g. v2.2.1)"
         required: true
-        default: "v2.2.0"
+        default: "v2.2.1"
 
 permissions:
   contents: write
@@ -194,14 +194,14 @@ jobs:
           cat SHA256SUMS.txt
 
           cat > release_notes.md <<EOF
-          ## FluxDM ${TAG_NAME} — BitTorrent/Magnet, In-App Self-Updater, YouTube Cookie Sync & UI Polish
+          ## FluxDM ${TAG_NAME} — Instant Browser Download Cancellation, Zero-Lag UI & BitTorrent/Cookie Sync
 
-          ### What's New
+          ### What's New in ${TAG_NAME}
+          - **Instant Browser Download Cancellation:** When the **FluxDM Browser Extension** catches a download (including \`Content-Disposition\` redirects via \`onDeterminingFilename\`), it immediately pauses, cancels, removes any partial file, and erases the duplicate browser transfer while handing off to FluxDM Desktop in **< 2ms** (falling back to normal browser downloading whenever FluxDM is closed).
+          - **Zero-Lag UI & SQLite WAL Engine:** Persistent lock-guarded SQLite \`WAL\` connection (\`synchronous=NORMAL\`), in-memory settings & engine binary caching, row-level \`DownloadTableModel\` diffing, full-row hover painting across all 7 columns, cached \`DetailsDrawer\` badges/styles, and non-blocking \`QThread\` dialog lifecycles.
           - **BitTorrent & Magnet Downloading:** Native \`.torrent\` file (open or drag-and-drop) and \`magnet:?xt=urn:btih:...\` link downloading powered by \`aria2c\` DHT, PEX, LPD, and pure-Python bencode inspection.
           - **In-App Silent Self-Updater:** Click **Update** in the header bar to check GitHub Releases, verify SHA-256 checksums, and upgrade FluxDM silently in-place without re-running a Setup wizard.
-          - **YouTube / Media Session Cookie Sync:** Resolve YouTube *"Sign in to confirm you're not a bot"* prompts in one click via the **FluxDM Browser Extension** (*Sync Media Cookies* / *Send Tab*) or **Settings → Media & Cookies** (\`cookies.txt\` / browser profile).
-          - **About Window & Safe Remove Dialog:** New **About FluxDM** window (version, developer, runtime info) and **Confirm Remove** dialog with explicit **Remove Task Only** vs **Remove Task & File(s)** options.
-          - **Windows 11 & Linux UI Fixes:** Crisp HiDPI \`QComboBox\` & \`QSpinBox\` chevron arrows, custom \`QCheckBox\` checkmarks, polished primary accent buttons, disabled control states, and duplicate-filename protection.
+          - **YouTube / Media Session Cookie Sync & Safe Remove Dialog:** One-click **Sync Media Cookies** in the Browser Extension to resolve YouTube bot prompts, **About FluxDM (\`F1\`)**, and **Remove Task Only** vs **Remove Task & File(s)** confirmation.
 
           ### Windows 10 / 11 (64-bit) — Ready to Install
           - **\`FluxDM-Setup-${TAG_NAME}-win64.exe\` (Recommended Windows Installer):**

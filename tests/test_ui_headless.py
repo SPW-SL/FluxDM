@@ -257,3 +257,93 @@ def test_about_update_remove_and_settings_cookies_dialogs(
     assert "{{QSS_ICONS}}" not in dark_css
     assert "chevron_down_dark.png" in dark_css
     settings_dlg.reject()
+
+
+def test_table_diffing_hover_painting_and_persistent_sqlite_cache(
+    qtbot: object,
+    repository: DownloadRepository,
+    tmp_path: Path,
+) -> None:
+    from ui.dialogs.add_url_dialog import AddUrlDialog
+    from ui.table_model import DownloadTableModel
+
+    # 1. Persistent SQLite connection + settings cache + transparent reopen after close()
+    s1 = repository.get_settings()
+    s1.max_concurrent_downloads = 6
+    repository.save_settings(s1)
+    assert repository.get_settings().max_concurrent_downloads == 6
+    repository.close()
+    assert repository.get_settings().max_concurrent_downloads == 6
+
+    # 2. DownloadTableModel emits dataChanged strictly for modified rows (0 when unchanged)
+    model = DownloadTableModel()
+    t1 = DownloadTask(
+        id="row-0",
+        url="https://example.com/a.zip",
+        file_name="a.zip",
+        save_dir=tmp_path,
+        category="Compressed",
+        status=DownloadStatus.DOWNLOADING,
+        total_bytes=10_000,
+        downloaded_bytes=2_000,
+        speed_bps=512_000.0,
+    )
+    t2 = DownloadTask(
+        id="row-1",
+        url="https://example.com/b.pdf",
+        file_name="b.pdf",
+        save_dir=tmp_path,
+        category="Documents",
+        status=DownloadStatus.COMPLETED,
+        total_bytes=5_000,
+        downloaded_bytes=5_000,
+    )
+    model.update_tasks([t1, t2])
+
+    changed_spans: list[tuple[int, int]] = []
+    model.dataChanged.connect(lambda top, bot: changed_spans.append((top.row(), bot.row())))
+
+    # Identical snapshot -> 0 repaint emissions
+    model.update_tasks([t1, t2])
+    assert changed_spans == []
+
+    # Mutate only row 0 -> only (0, 0) emitted, row 1 untouched
+    t1_progressed = DownloadTask(
+        id="row-0",
+        url="https://example.com/a.zip",
+        file_name="a.zip",
+        save_dir=tmp_path,
+        category="Compressed",
+        status=DownloadStatus.DOWNLOADING,
+        total_bytes=10_000,
+        downloaded_bytes=5_000,
+        speed_bps=1_024_000.0,
+    )
+    model.update_tasks([t1_progressed, t2])
+    assert changed_spans == [(0, 0)]
+
+    # 3. Full-row hover painting across all 7 custom delegates & AddUrlDialog target replacement
+    window = MainWindow(repository=repository, smoke_mode=True)
+    qtbot.addWidget(window)  # type: ignore[attr-defined]
+    window.show()
+    window._on_tasks_updated([t1_progressed, t2])
+
+    window.table_view._set_hovered_row(0)
+    assert window.table_view.hovered_row == 0
+    window.table_view.grab()
+    window.table_view._set_hovered_row(-1)
+    assert window.table_view.hovered_row == -1
+
+    # Inspect task repeatedly -> badge key & normal style stay cached without churn
+    window.details_drawer.show_task(t1_progressed)
+    assert window.details_drawer._rendered_badge_key is not None
+    assert window.details_drawer._status_style_kind == "normal"
+    window.details_drawer.show_task(t1_progressed)
+
+    add_dlg = AddUrlDialog(window.bridge, repository.get_settings(), parent=window)
+    qtbot.addWidget(add_dlg)  # type: ignore[attr-defined]
+    add_dlg.set_target_url("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test")
+    assert add_dlg.edit_url.text().startswith("magnet:?")
+    add_dlg.reject()
+
+    window.quit_application()

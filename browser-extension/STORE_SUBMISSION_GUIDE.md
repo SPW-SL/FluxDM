@@ -3,14 +3,14 @@
 ## Option A — Install Immediately (No Store Wait)
 
 ### Chrome / Microsoft Edge / Brave / Opera / Vivaldi
-1. Download **`FluxDM-Browser-Extension-v2.2.0-chrome-edge.zip`** from [GitHub Releases](https://github.com/SPW-SL/FluxDM/releases/latest) and extract it to a permanent folder (e.g., `C:\FluxDM-Extension` or `~/FluxDM-Extension`).
+1. Download **`FluxDM-Browser-Extension-v2.2.1-chrome-edge.zip`** from [GitHub Releases](https://github.com/SPW-SL/FluxDM/releases/latest) and extract it to a permanent folder (e.g., `C:\FluxDM-Extension` or `~/FluxDM-Extension`).
 2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 3. Toggle **Developer mode** ON (top-right corner).
 4. Click **Load unpacked** and select the extracted folder.
-5. Make sure **FluxDM Desktop** (`v2.2.0+`) is running — click the FluxDM extension icon in your browser toolbar to see **`● Connected v2.2.0`**.
+5. Make sure **FluxDM Desktop** (`v2.2.1+`) is running — click the FluxDM extension icon in your browser toolbar to see **`● Connected v2.2.1`**.
 
 ### Mozilla Firefox
-1. Download **`FluxDM-Browser-Extension-v2.2.0-firefox.zip`** from [GitHub Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
+1. Download **`FluxDM-Browser-Extension-v2.2.1-firefox.zip`** from [GitHub Releases](https://github.com/SPW-SL/FluxDM/releases/latest).
 2. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** and select the `.zip` (or sign it for free as a self-distributed `.xpi` on [addons.mozilla.org](https://addons.mozilla.org/developers/)).
 
 ---
@@ -21,9 +21,9 @@ Because browser stores require your personal developer account sign-in (and Goog
 
 | Store | Developer Dashboard | File to Upload | Cost |
 | :--- | :--- | :--- | :--- |
-| **Chrome Web Store** | `https://chrome.google.com/webstore/devconsole` | `FluxDM-Browser-Extension-v2.2.0-chrome-edge.zip` | \$5 one-time |
-| **Microsoft Edge Add-ons** | `https://partner.microsoft.com/dashboard/microsoftedge` | `FluxDM-Browser-Extension-v2.2.0-chrome-edge.zip` | **Free (\$0)** |
-| **Firefox Add-ons (AMO)** | `https://addons.mozilla.org/developers/` | `FluxDM-Browser-Extension-v2.2.0-firefox.zip` | **Free (\$0)** |
+| **Chrome Web Store** | `https://chrome.google.com/webstore/devconsole` | `FluxDM-Browser-Extension-v2.2.1-chrome-edge.zip` | \$5 one-time |
+| **Microsoft Edge Add-ons** | `https://partner.microsoft.com/dashboard/microsoftedge` | `FluxDM-Browser-Extension-v2.2.1-chrome-edge.zip` | **Free (\$0)** |
+| **Firefox Add-ons (AMO)** | `https://addons.mozilla.org/developers/` | `FluxDM-Browser-Extension-v2.2.1-firefox.zip` | **Free (\$0)** |
 
 ### Ready-to-Paste Chrome Web Store Privacy Tab Answers
 

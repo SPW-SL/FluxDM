@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "FluxDM Download Manager Integration",
   "short_name": "FluxDM",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Catch browser downloads, BitTorrent/magnet links, and send non-DRM media URLs with session cookies directly to FluxDM Desktop.",
   "minimum_chrome_version": "109",
   "icons": {

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluxdm"
-version = "2.2.0"
+version = "2.2.1"
 description = "Clean, fast, cross-platform desktop download, media & BitTorrent manager for Windows and Linux"
 readme = "README.md"
 requires-python = ">=3.11"
