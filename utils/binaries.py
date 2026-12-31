@@ -58,6 +58,7 @@ class BinaryManager:
         self._bundled_bin_dir = (
             bundled_bin_dir if bundled_bin_dir is not None else get_bundled_bin_dir()
         )
+        self._cached_statuses: dict[str, BinaryStatus] | None = None
 
     @property
     def local_bin_dir(self) -> Path:
@@ -148,9 +149,17 @@ class BinaryManager:
             message=hint,
         )
 
-    def detect_all(self) -> dict[str, BinaryStatus]:
-        """Detect status of aria2c, yt-dlp, and ffmpeg."""
-        return {name: self.detect_binary(name) for name in MANAGED_BINARIES}
+    @property
+    def cached_statuses(self) -> dict[str, BinaryStatus] | None:
+        return dict(self._cached_statuses) if self._cached_statuses is not None else None
+
+    def detect_all(self, *, force_refresh: bool = False) -> dict[str, BinaryStatus]:
+        """Detect status of aria2c, yt-dlp, and ffmpeg (cached after first scan unless refreshed)."""
+        if self._cached_statuses is not None and not force_refresh:
+            return dict(self._cached_statuses)
+        result = {name: self.detect_binary(name) for name in MANAGED_BINARIES}
+        self._cached_statuses = dict(result)
+        return result
 
     def check_and_update_engines(
         self,
@@ -164,8 +173,12 @@ class BinaryManager:
             if progress_callback is not None:
                 progress_callback(msg)
 
+        if not allow_network and self._cached_statuses is not None:
+            emit("Engine status verified.")
+            return dict(self._cached_statuses)
+
         emit("Scanning local bin/ and system PATH for engines...")
-        statuses = self.detect_all()
+        statuses = self.detect_all(force_refresh=True)
 
         if allow_network:
             yt_status = statuses["yt-dlp"]
@@ -189,7 +202,7 @@ class BinaryManager:
                     )
                     self._download_binary(download_url, target)
 
-            statuses = self.detect_all()
+            statuses = self.detect_all(force_refresh=True)
 
         emit("Engine check complete.")
         return statuses

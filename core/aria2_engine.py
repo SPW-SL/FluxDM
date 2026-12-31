@@ -23,6 +23,7 @@ from core.torrent_utils import (
     resolve_local_torrent_path,
 )
 from utils.binaries import BinaryManager
+from utils.paths import get_cache_dir
 from utils.subprocesses import build_subprocess_kwargs
 
 
@@ -124,6 +125,8 @@ class Aria2RpcEngine:
         self._binary_manager = binary_manager or BinaryManager()
         self._binary_path = binary_path
         self._process: subprocess.Popen[bytes] | None = None
+        self._stderr_file: Any = None
+        self._stderr_log_path: Path | None = None
         self._port: int = 0
         self._secret: str = ""
         self._rpc_url: str = ""
@@ -178,24 +181,28 @@ class Aria2RpcEngine:
                 "--quiet=true",
             ]
             popen_kwargs = build_subprocess_kwargs(new_process_group=True)
+            log_path = get_cache_dir(ensure_exists=True) / "aria2c_daemon.log"
+            self._stderr_log_path = log_path
+            self._stderr_file = log_path.open("wb")
             self._process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=self._stderr_file,
                 **popen_kwargs,
             )
-            self._client = httpx.AsyncClient(timeout=10.0)
+            self._client = httpx.AsyncClient(timeout=8.0)
 
             # Wait for JSON-RPC readiness
             deadline = asyncio.get_running_loop().time() + 6.0
             last_err: Exception | None = None
             while asyncio.get_running_loop().time() < deadline:
                 if self._process.poll() is not None:
-                    stderr_bytes = self._process.stderr.read() if self._process.stderr else b""
-                    raise Aria2RpcError(
-                        f"aria2c exited prematurely ({self._process.returncode}): "
-                        f"{stderr_bytes.decode('utf-8', errors='replace').strip()}"
-                    )
+                    rc = self._process.returncode
+                    await self._force_kill()
+                    err_txt = ""
+                    if log_path.is_file():
+                        err_txt = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                    raise Aria2RpcError(f"aria2c exited prematurely ({rc}): {err_txt}")
                 try:
                     version_info = await self._rpc("aria2.getVersion")
                     if isinstance(version_info, dict) and "version" in version_info:
@@ -227,16 +234,21 @@ class Aria2RpcEngine:
         if proc is not None:
             if proc.poll() is None:
                 try:
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=0.8)
                 except subprocess.TimeoutExpired:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=1.5)
+                        proc.wait(timeout=1.0)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=1.0)
-            if proc.stderr is not None:
-                proc.stderr.close()
+                        proc.wait(timeout=0.8)
+
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.close()
+            except OSError:
+                pass
+            self._stderr_file = None
 
     async def _rpc(self, method: str, params: list[Any] | None = None) -> Any:
         if self._client is None:

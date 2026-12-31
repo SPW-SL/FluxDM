@@ -370,6 +370,7 @@ class HttpRangeEngine:
         segment.status = "downloading"
         state.active_connections += 1
         bytes_since_persist = 0
+        last_persist_ts = time.monotonic()
         try:
             headers = {"Range": f"bytes={cursor}-{segment.end_byte}"}
             async with client.stream("GET", url, headers=headers) as resp:
@@ -399,8 +400,14 @@ class HttpRangeEngine:
                     task.downloaded_bytes = sum(s.downloaded_bytes for s in task.segments)
                     bytes_since_persist += n
 
-                    if self._repo and bytes_since_persist >= 256 * 1024:
+                    now_ts = time.monotonic()
+                    if (
+                        self._repo
+                        and bytes_since_persist >= 512 * 1024
+                        and (now_ts - last_persist_ts) >= 1.0
+                    ):
                         bytes_since_persist = 0
+                        last_persist_ts = now_ts
                         self._repo.update_segment_progress(
                             task.id,
                             segment.segment_index,

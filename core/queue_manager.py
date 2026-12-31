@@ -105,7 +105,7 @@ class QueueManager:
         direct_controller: DirectDownloadController | None = None,
         ytdlp_engine: YtDlpEngine | None = None,
         router: SmartURLRouter | None = None,
-        poll_interval: float = 0.25,
+        poll_interval: float = 0.35,
     ) -> None:
         self._repo = repository
         self._binary_manager = binary_manager or BinaryManager()
@@ -550,7 +550,19 @@ class QueueManager:
                     slot_freed = True
                     continue
 
-                changed = True
+                before_sig = (
+                    task.status,
+                    task.downloaded_bytes,
+                    task.total_bytes,
+                    int(task.speed_bps) // 256,
+                    task.eta_seconds,
+                    task.active_connections,
+                    task.file_name,
+                    task.error_message,
+                    len(task.segments),
+                    tuple(s.downloaded_bytes // 16384 for s in task.segments),
+                )
+
                 if task.engine_type == EngineType.YTDLP:
                     snap = await self._ytdlp.get_snapshot(task)
                 else:
@@ -582,6 +594,21 @@ class QueueManager:
                     self._repo.upsert_download(task)
                     if task.status == DownloadStatus.COMPLETED:
                         newly_completed.append(_clone_task(task))
+
+                after_sig = (
+                    task.status,
+                    task.downloaded_bytes,
+                    task.total_bytes,
+                    int(task.speed_bps) // 256,
+                    task.eta_seconds,
+                    task.active_connections,
+                    task.file_name,
+                    task.error_message,
+                    len(task.segments),
+                    tuple(s.downloaded_bytes // 16384 for s in task.segments),
+                )
+                if after_sig != before_sig:
+                    changed = True
 
         if slot_freed:
             await self._dispatch_queued()

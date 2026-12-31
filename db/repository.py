@@ -32,26 +32,50 @@ class DownloadRepository:
         self._db_path = Path(db_path) if db_path is not None else get_db_path()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._settings_cache: AppSettings | None = None
         self.initialize()
 
     @property
     def db_path(self) -> Path:
         return self._db_path
 
+    def _ensure_connection(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(
+                str(self._db_path),
+                timeout=30.0,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-8000;")
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection cleanly."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            conn = sqlite3.connect(str(self._db_path), timeout=30.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys=ON;")
+            conn = self._ensure_connection()
             try:
                 yield conn
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
-            finally:
-                conn.close()
 
     def initialize(self) -> None:
         """Apply schema migrations and seed default categories & settings."""
@@ -422,22 +446,30 @@ class DownloadRepository:
     # ------------------------------------------------------------------
 
     def get_settings(self) -> AppSettings:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT key, value_json FROM settings;").fetchall()
-            raw: dict[str, Any] = {str(r["key"]): json.loads(r["value_json"]) for r in rows}
-            settings = AppSettings.from_dict(raw)
-            if not settings.default_download_dir:
-                settings.default_download_dir = str(get_default_downloads_dir(ensure_exists=True))
-            return settings
+        with self._lock:
+            if self._settings_cache is not None:
+                return AppSettings.from_dict(self._settings_cache.to_dict())
+            with self._connect() as conn:
+                rows = conn.execute("SELECT key, value_json FROM settings;").fetchall()
+                raw: dict[str, Any] = {str(r["key"]): json.loads(r["value_json"]) for r in rows}
+                settings = AppSettings.from_dict(raw)
+                if not settings.default_download_dir:
+                    settings.default_download_dir = str(
+                        get_default_downloads_dir(ensure_exists=True)
+                    )
+                self._settings_cache = AppSettings.from_dict(settings.to_dict())
+                return settings
 
     def save_settings(self, settings: AppSettings) -> None:
-        with self._connect() as conn:
-            for key, value in settings.to_dict().items():
-                conn.execute(
-                    """
-                    INSERT INTO settings(key, value_json)
-                    VALUES (?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;
-                    """,
-                    (key, json.dumps(value)),
-                )
+        with self._lock:
+            with self._connect() as conn:
+                for key, value in settings.to_dict().items():
+                    conn.execute(
+                        """
+                        INSERT INTO settings(key, value_json)
+                        VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;
+                        """,
+                        (key, json.dumps(value)),
+                    )
+            self._settings_cache = AppSettings.from_dict(settings.to_dict())

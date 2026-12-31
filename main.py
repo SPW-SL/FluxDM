@@ -62,6 +62,7 @@ def run_headless_smoke_test() -> int:
     assert len(categories) >= 6
     assert settings.max_concurrent_downloads >= 1
     assert "aria2c" in binaries and "yt-dlp" in binaries and "ffmpeg" in binaries
+    repo.close()
     return 0
 
 
@@ -83,9 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     repo = DownloadRepository()
     repo.recover_interrupted_downloads()
 
-    window = MainWindow(repository=repo)
-    window.show()
-    return app.exec()
+    try:
+        window = MainWindow(repository=repo)
+        window.show()
+        return app.exec()
+    finally:
+        repo.close()
 
 
 if __name__ == "__main__":
