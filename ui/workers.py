@@ -14,9 +14,35 @@ from core.checksum import compute_file_hash
 from core.models import DownloadStatus, DownloadTask, MediaOptions, RouteTarget
 from core.queue_manager import QueueManager
 from core.scheduler import QueueScheduler
+from core.torrent_utils import is_magnet_uri
 from core.updater import UpdateCheckResult, check_for_updates, download_and_verify_update
 from db.repository import DownloadRepository
 from utils.binaries import BinaryManager
+
+_KEEPALIVE_WORKERS: set[QThread] = set()
+
+
+def track_background_worker(worker: QThread) -> None:
+    """Keep a parentless QThread referenced until finished so closing dialogs never aborts or freezes."""
+    _KEEPALIVE_WORKERS.add(worker)
+
+    def _cleanup() -> None:
+        _KEEPALIVE_WORKERS.discard(worker)
+        worker.deleteLater()
+
+    worker.finished.connect(_cleanup)
+
+
+def shutdown_tracked_workers(timeout_ms: int = 800) -> None:
+    """Cancel and briefly await any tracked background workers during full app exit."""
+    for worker in list(_KEEPALIVE_WORKERS):
+        cancel_fn = getattr(worker, "cancel", None)
+        if callable(cancel_fn):
+            cancel_fn()
+    for worker in list(_KEEPALIVE_WORKERS):
+        if worker.isRunning():
+            worker.wait(timeout_ms)
+        _KEEPALIVE_WORKERS.discard(worker)
 
 
 class UpdateCheckWorker(QThread):
@@ -241,30 +267,54 @@ class EngineBridge(QObject):
             self.browser_url_caught.emit(req.url)
             return {"accepted": True, "mode": "interactive_dialog", "url": req.url}
 
-        # Probe URL to check if it's a web video page vs direct downloadable file
+        # Return 202 immediately (<2ms) so the browser extension cancels Chrome/Firefox's
+        # native download before it writes bytes or opens a Save As dialog.
+        asyncio.create_task(self._enqueue_browser_download_async(req))
+        return {
+            "accepted": True,
+            "mode": "queued",
+            "url": req.url,
+            "file_name": req.file_name or "",
+        }
+
+    async def _enqueue_browser_download_async(self, req: CaughtDownloadRequest) -> None:
+        """Probe and enqueue a browser-caught link asynchronously off the HTTP response path."""
         try:
+            if is_magnet_uri(req.url):
+                probe = await self._qm.inspect_url(req.url)
+                task = await self._qm.add_download(
+                    url=req.url,
+                    file_name=req.file_name or probe.suggested_filename,
+                    route=RouteTarget.TORRENT,
+                    total_bytes=req.file_size or (probe.total_bytes or 0),
+                    accept_ranges=True,
+                )
+                self.browser_download_queued.emit(task.file_name)
+                return
+
             probe = await self._qm.inspect_url(req.url)
             if probe.route == RouteTarget.MEDIA and not req.file_name:
                 self.browser_url_caught.emit(req.url)
-                return {"accepted": True, "mode": "video_picker", "url": req.url}
+                return
 
+            route = RouteTarget.TORRENT if probe.route == RouteTarget.TORRENT else RouteTarget.DIRECT
             task = await self._qm.add_download(
-                url=req.url,
+                url=probe.final_url or req.url,
                 file_name=req.file_name or probe.suggested_filename,
-                route=probe.route if probe.route == RouteTarget.TORRENT else RouteTarget.DIRECT,
+                route=route,
                 total_bytes=req.file_size or (probe.total_bytes or 0),
                 accept_ranges=probe.accept_ranges,
             )
         except Exception:  # noqa: BLE001
+            fallback_route = RouteTarget.TORRENT if is_magnet_uri(req.url) else RouteTarget.DIRECT
             task = await self._qm.add_download(
                 url=req.url,
                 file_name=req.file_name,
-                route=RouteTarget.DIRECT,
+                route=fallback_route,
                 total_bytes=req.file_size,
             )
 
         self.browser_download_queued.emit(task.file_name)
-        return {"accepted": True, "mode": "queued", "task_id": task.id, "file_name": task.file_name}
 
     async def _handle_browser_batch(
         self, urls: list[str], referrer: str | None
